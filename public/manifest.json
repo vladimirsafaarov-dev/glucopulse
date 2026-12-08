@@ -1,0 +1,19 @@
+{
+  "name": "GlucoPulse - Smart Diabetes Companion",
+  "short_name": "GlucoPulse",
+  "description": "Blood glucose, insulin, Iranian & international nutrition tracker with clinical analytics.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F4F7FB",
+  "theme_color": "#10B981",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
