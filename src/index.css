@@ -1,0 +1,63 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@keyframes floatSlow {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-7px); }
+}
+
+@keyframes floatDelayed {
+  0%, 100% { transform: translateY(0px) rotate(0deg); }
+  50% { transform: translateY(-5px) rotate(4deg); }
+}
+
+@keyframes pulseRing {
+  0% { transform: scale(0.95); opacity: 0.7; }
+  50% { transform: scale(1.06); opacity: 1; }
+  100% { transform: scale(0.95); opacity: 0.7; }
+}
+
+@keyframes thinkBob {
+  0%, 100% { transform: translateY(0px) rotate(-1deg); }
+  50% { transform: translateY(-4px) rotate(1.5deg); }
+}
+
+@keyframes confettiPop {
+  0% { transform: translateY(10px) scale(0.8); opacity: 0; }
+  50% { opacity: 1; }
+  100% { transform: translateY(-10px) scale(1.05); opacity: 0.9; }
+}
+
+.animate-float-slow {
+  animation: floatSlow 3.4s ease-in-out infinite;
+}
+
+.animate-float-delayed {
+  animation: floatDelayed 4.2s ease-in-out infinite;
+}
+
+.animate-pulse-ring {
+  animation: pulseRing 2.8s ease-in-out infinite;
+}
+
+.animate-think-bob {
+  animation: thinkBob 2.6s ease-in-out infinite;
+}
+
+.animate-confetti {
+  animation: confettiPop 2.4s ease-in-out infinite alternate;
+}
+
+.font-fa {
+  font-family: 'Vazirmatn', 'Inter', system-ui, sans-serif;
+}
+
+.font-en {
+  font-family: 'Inter', system-ui, sans-serif;
+}
+
+.ltr-nums {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
