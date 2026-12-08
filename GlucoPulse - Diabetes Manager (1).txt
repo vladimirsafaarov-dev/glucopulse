@@ -1,0 +1,4290 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import {
+  getAuth,
+  signInAnonymously,
+  signInWithCustomToken,
+  onAuthStateChanged,
+} from 'firebase/auth';
+import {
+  getFirestore,
+  doc,
+  setDoc,
+  deleteDoc,
+  onSnapshot,
+  collection,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  ResponsiveContainer,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  Tooltip,
+  ReferenceLine,
+  Cell,
+  CartesianGrid,
+} from 'recharts';
+import {
+  Activity,
+  Plus,
+  Utensils,
+  BarChart3,
+  Image as ImageIcon,
+  User,
+  ChevronLeft,
+  ChevronRight,
+  Trash2,
+  Edit3,
+  Sparkles,
+  Upload,
+  Download,
+  Check,
+  X,
+  Syringe,
+  Droplets,
+  Search,
+  Globe,
+  RefreshCw,
+  Database,
+  Camera,
+  HeartPulse,
+  Flame,
+  Info,
+  ArrowRight,
+  ArrowLeft,
+  Code2,
+  Wand2,
+  RotateCcw,
+  Play,
+  Calendar,
+  TrendingUp,
+  ShieldCheck,
+  Sliders,
+} from 'lucide-react';
+
+/* ============================================================================
+ * 1. FIREBASE INITIALIZATION (OUTSIDE COMPONENT)
+ * ========================================================================== */
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'glucopulse-app';
+let firebaseApp = null;
+let auth = null;
+let db = null;
+
+try {
+  if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+    const firebaseConfig = JSON.parse(__firebase_config);
+    firebaseApp = initializeApp(firebaseConfig);
+    auth = getAuth(firebaseApp);
+    db = getFirestore(firebaseApp);
+  }
+} catch (err) {
+  console.error('Firebase init fallback to local state:', err);
+}
+
+/* ============================================================================
+ * 2. GREGORIAN TO JALALI (SHAMSI) DUAL CALENDAR UTILITIES
+ * ========================================================================== */
+const JALALI_MONTHS_FA = [
+  'فروردین', 'اردیبهشت', 'خرداد', 'تیر', 'مرداد', 'شهریور',
+  'مهر', 'آبان', 'آذر', 'دی', 'بهمن', 'اسفند',
+];
+const JALALI_MONTHS_EN = [
+  'Farvardin', 'Ordibehesht', 'Khordad', 'Tir', 'Mordad', 'Shahrivar',
+  'Mehr', 'Aban', 'Azar', 'Dey', 'Bahman', 'Esfand',
+];
+const GREGORIAN_MONTHS_SHORT = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+function gregorianToJalali(gy, gm, gd) {
+  const g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+  const gy2 = gm > 2 ? gy + 1 : gy;
+  let days =
+    355666 +
+    365 * gy +
+    Math.floor((gy2 + 3) / 4) -
+    Math.floor((gy2 + 99) / 100) +
+    Math.floor((gy2 + 399) / 400) +
+    gd +
+    g_d_m[gm - 1];
+  let jy = -1595 + 33 * Math.floor(days / 12053);
+  days %= 12053;
+  jy += 4 * Math.floor(days / 1461);
+  days %= 1461;
+  if (days > 365) {
+    jy += Math.floor((days - 1) / 365);
+    days = (days - 1) % 365;
+  }
+  const jm = days < 186 ? 1 + Math.floor(days / 31) : 7 + Math.floor((days - 186) / 30);
+  const jd = 1 + (days < 186 ? days % 31 : (days - 186) % 30);
+  return { jy, jm, jd };
+}
+
+function getTodayISO() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function shiftDateISO(isoDate, deltaDays) {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const date = new Date(y, m - 1, d + deltaDays);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function formatDualDate(isoDate, lang = 'en', short = false) {
+  if (!isoDate) return { shamsi: '', gregorian: '' };
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const { jy, jm, jd } = gregorianToJalali(y, m, d);
+  if (short) {
+    return {
+      shamsi: `${jy}/${String(jm).padStart(2, '0')}/${String(jd).padStart(2, '0')}`,
+      shamsiShort: `${String(jm).padStart(2, '0')}/${String(jd).padStart(2, '0')}`,
+      gregorian: `${GREGORIAN_MONTHS_SHORT[m - 1]} ${d}`,
+      gregorianFull: isoDate,
+    };
+  }
+  const shamsi =
+    lang === 'fa'
+      ? `${jd} ${JALALI_MONTHS_FA[jm - 1]} ${jy}`
+      : `${jd} ${JALALI_MONTHS_EN[jm - 1]} ${jy}`;
+  const gregorian = `${GREGORIAN_MONTHS_SHORT[m - 1]} ${d}, ${y}`;
+  return { shamsi, gregorian };
+}
+
+function getCurrentTimeHHMM() {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/* ============================================================================
+ * 3. CLINICAL BILINGUAL DICTIONARY (ENHANCED PRECISION ENGLISH + PERSIAN)
+ * ========================================================================== */
+const TRANSLATIONS = {
+  en: {
+    appName: 'GlucoPulse',
+    appTagline: 'Clinical Glycemic Companion',
+    navDashboard: 'Home',
+    navLog: 'Glucose',
+    navMeals: 'Nutrition',
+    navCharts: 'Analytics',
+    navStudio: 'Anim Dev',
+    navProfile: 'Profile',
+    today: 'Today',
+    prevDay: 'Previous Day',
+    nextDay: 'Next Day',
+    synced: 'Cloud Synced',
+    syncing: 'Syncing...',
+    offline: 'Local Mode',
+    quickAdd: 'Log Reading',
+    latestGlucose: 'Latest Capillary Glucose',
+    dailyAverage: 'Daily Mean (eAG)',
+    totalInsulin: 'Total Daily Insulin (TDI)',
+    bolusBasal: 'Bolus / Basal Split',
+    totalCarbs: 'Net Carbohydrates',
+    totalProtein: 'Protein Intake',
+    glycemicScore: 'Glycemic Stability Score',
+    glycemicScoreDesc: 'Learn how monitoring glucose variability helps optimize daily insulin timing and energy.',
+    bloodGlucoseCardTitle: 'Blood glucose',
+    bloodGlucoseCardDesc: 'Record pre-meal, postprandial, and fasting readings to stay within your clinical target range.',
+    insulinCardTitle: 'Insulin & Vascular Load',
+    insulinCardDesc: 'Track rapid-acting bolus and long-acting basal doses with precision timing.',
+    nutritionCardTitle: 'Nutrition & AI Carbs',
+    nutritionCardDesc: 'Calculate glycemic impact, carbohydrates, and protein from meals or photos.',
+    fitnessCardTitle: 'Activity & Metabolic Index',
+    fitnessCardDesc: 'Correlate your physical activity intensity with insulin sensitivity trends.',
+    noReadingsToday: 'No blood glucose readings logged for this date yet.',
+    noMealsToday: 'No meals logged for this date yet.',
+    addReading: 'Log Blood Glucose & Insulin',
+    editReading: 'Edit Clinical Entry',
+    glucoseValue: 'Blood Glucose',
+    time: 'Timestamp',
+    context: 'Measurement Context',
+    insulinSection: 'Insulin Regimen',
+    insulinCategory: 'Pharmacokinetic Class',
+    insulinType: 'Insulin Formulation',
+    insulinTiming: 'Administration Timing',
+    insulinUnits: 'Dose (Units)',
+    injectionTime: 'Injection Time',
+    attachPhoto: 'Attach Glucometer / Lab Sheet Photo (Optional)',
+    notes: 'Clinical Notes / Symptoms',
+    notesPlaceholder: 'e.g., mild tremor, 30 min brisk walk, post-workout...',
+    save: 'Save Entry',
+    cancel: 'Cancel',
+    delete: 'Delete',
+    confirmDeleteTitle: 'Delete Entry?',
+    confirmDeleteMsg: 'This action cannot be undone. Are you sure you want to remove this record?',
+    loadDemo: 'Load 30-Day Clinical Dataset',
+    clearDemo: 'Clear Demo Dataset',
+    demoLoaded: '30-day clinical dataset loaded!',
+    demoCleared: 'Demo dataset cleared.',
+    dailyLogTable: 'Daily Glycemic & Insulin Log',
+    date: 'Date (Gregorian / Shamsi)',
+    glucose: 'Glucose',
+    insulin: 'Insulin Dose',
+    photo: 'Attachment',
+    actions: 'Actions',
+    inRange: 'In Target (TIR)',
+    high: 'Hyperglycemia',
+    low: 'Hypoglycemia',
+    // Contexts
+    ctxFasting: 'Fasting (AM)',
+    ctxPreBreakfast: 'Pre-Breakfast',
+    ctxPostBreakfast: '2h Post-Breakfast',
+    ctxPreLunch: 'Pre-Lunch',
+    ctxPostLunch: '2h Post-Lunch',
+    ctxPreDinner: 'Pre-Dinner',
+    ctxPostDinner: '2h Post-Dinner',
+    ctxBedtime: 'Bedtime',
+    ctxRandom: 'Random / Check',
+    // Insulin
+    insNone: 'None',
+    insShort: 'Rapid / Short-Acting (Bolus)',
+    insLong: 'Long-Acting (Basal)',
+    insCustom: 'Other / Custom',
+    insNovoRapid: 'NovoRapid (Insulin Aspart)',
+    insRegular: 'Regular (Human R)',
+    insLantus: 'Lantus (Insulin Glargine)',
+    timBeforeMeal: 'Pre-Prandial (Before Meal)',
+    timWithMeal: 'With Meal',
+    timCorrection: 'Correction Bolus',
+    timBasal: 'Basal Background',
+    // Meals & AI
+    mealBreakfast: 'Breakfast',
+    mealLunch: 'Lunch',
+    mealDinner: 'Dinner',
+    mealSnack: 'Snack',
+    iranianFoodsTitle: 'Nutrition & Iranian Cuisine Database',
+    searchFoodPlaceholder: 'Search foods (e.g., Rice, Sangak, Chicken, Ghormeh...)',
+    portion: 'Servings',
+    addToMeal: 'Log Food',
+    dailyMacroTable: 'Daily Macronutrient Ledger',
+    foodItem: 'Food Item',
+    meal: 'Meal',
+    carbs: 'Carbs',
+    protein: 'Protein',
+    calories: 'Energy',
+    aiAnalyzerTitle: 'AI Clinical Meal Analyzer',
+    aiAnalyzerDesc: 'Upload a meal photo or describe portion sizes for instant Carbohydrate, Protein, Calorie, and Glycemic Load estimation.',
+    aiTextPlaceholder: 'e.g., 150g grilled salmon, 1 cup steamed rice, mixed green salad...',
+    aiUploadFood: 'Upload Photo',
+    aiAnalyzeBtn: 'Analyze Meal',
+    aiAnalyzing: 'Calculating macros...',
+    aiAddResult: 'Add Estimate to Daily Ledger',
+    aiDisclaimer: 'Nutritional estimates are for tracking support only. Always verify bolus calculations with your endocrinologist.',
+    glycemicImpact: 'Glycemic Impact',
+    giLow: 'Low GI',
+    giMedium: 'Moderate GI',
+    giHigh: 'High GI',
+    // Charts & Clinical Analytics
+    chartHourly: 'Hourly Profile',
+    chart7Days: '7-Day Trend',
+    chart30Days: '30-Day Report',
+    avgLine: 'Mean',
+    targetRange: 'Target Zone',
+    overallAvg: 'Mean Glucose (eAG)',
+    timeInRange: 'Time in Range (TIR)',
+    glycemicVar: 'Variability (CV%)',
+    avgDailyInsulin: 'Mean Daily Insulin',
+    avgDailyCarbs: 'Mean Daily Carbs',
+    estHbA1c: 'GMI (Est. HbA1c)',
+    minMax: 'Min / Max Range',
+    readingsCount: 'Readings',
+    statsTable7: '7-Day Clinical Breakdown',
+    statsTable30: '30-Day Longitudinal Summary',
+    // Onboarding Wizard
+    obSkip: 'Skip',
+    obBack: 'Back',
+    obNext: 'Next',
+    obGetStarted: 'Get Started',
+    obStartApp: 'Start Using App',
+    obReplay: 'Replay Setup Wizard',
+    obWelcomeTitle: 'Welcome!',
+    obWelcomeSub: 'Your smart companion for precise blood sugar & insulin control',
+    obAgeTitle: 'How old are you?',
+    obAgeSub: 'Age helps calibrate clinical glycemic insights & metabolic baselines',
+    obAgePlaceholder: 'Enter your age',
+    obYears: 'years',
+    obGenderTitle: 'What is your gender?',
+    obGenderSub: 'Select your gender to personalize your health companion animations',
+    obHeightTitle: 'What is your height?',
+    obHeightSub: 'Stand tall — used to compute accurate BMI and metabolic profile',
+    obWeightTitle: 'What is your weight?',
+    obWeightSub: 'Step on the scale — helps track insulin sensitivity per kg',
+    obActivityTitle: 'Daily activity level?',
+    obActivitySub: 'Exercise directly influences glucose uptake and insulin dosing',
+    obUnitTitle: 'Choose your blood sugar unit',
+    obUnitSub: 'Select your preferred clinical measurement standard',
+    obCongratsTitle: 'Congratulations!',
+    obCongratsSub: "You're all set! Let's take control of your health together",
+    // Animation Studio & Media Hub
+    studioTitle: 'Animation Developer Studio & Media Hub',
+    studioDesc: 'Inject custom SVG code, animated GIFs, or image URLs into any onboarding step or dashboard card. Changes apply live!',
+    studioTabSlots: 'Animation Slots (Dev)',
+    studioTabGallery: 'Media & Reports Gallery',
+    slotLabel: 'Target Animation Slot',
+    animTypeSvg: 'Inline SVG Code',
+    animTypeUpload: 'Upload GIF / PNG / SVG',
+    animTypeUrl: 'External Image / GIF URL',
+    applyAnim: 'Apply Live Animation',
+    resetAnim: 'Reset to Built-in',
+    customSlotName: 'New Custom Slot ID (Optional)',
+    addCustomSlot: 'Create Custom Slot',
+    exportManifest: 'Export Animation Manifest (JSON)',
+    mediaCaption: 'Caption / Label',
+    mediaCategory: 'Category',
+    catAll: 'All',
+    catMeal: 'Meal Photo',
+    catInsulin: 'Insulin',
+    catReport: 'Lab Report',
+    catGif: 'Animated GIF',
+    noMedia: 'No media items uploaded yet.',
+    uploadMediaBtn: 'Upload Photo or GIF',
+    // Profile
+    profileTitle: 'Clinical Profile & Targets',
+    fullName: 'Full Name',
+    age: 'Age (yrs)',
+    gender: 'Gender',
+    male: 'Male',
+    female: 'Female',
+    other: 'Other',
+    height: 'Height (cm)',
+    weight: 'Weight (kg)',
+    activityLevel: 'Activity Level',
+    actSedentary: 'Sedentary',
+    actLight: 'Light (1-2d/wk)',
+    actModerate: 'Moderate (3-5d/wk)',
+    actActive: 'Active (6-7d/wk)',
+    actAthlete: 'Athlete',
+    unitLabel: 'Glucose Unit',
+    targetMin: 'Lower Target (mg/dL)',
+    targetMax: 'Upper Target (mg/dL)',
+    bmiLabel: 'Body Mass Index (BMI)',
+    bmiUnder: 'Underweight',
+    bmiNormal: 'Healthy Weight',
+    bmiOver: 'Overweight',
+    bmiObese: 'Obese',
+    saveProfile: 'Save Clinical Profile',
+    profileSaved: 'Profile saved & synced!',
+    backupSection: 'Data Portability (JSON Backup)',
+    exportJson: 'Export JSON',
+    importJson: 'Import JSON',
+    unitU: 'U',
+    unitG: 'g',
+    unitKcal: 'kcal',
+  },
+  fa: {
+    appName: 'گلوکوپالس',
+    appTagline: 'همراه هوشمند کنترل دیابت',
+    navDashboard: 'خانه',
+    navLog: 'قند خون',
+    navMeals: 'تغذیه',
+    navCharts: 'آمار و نمودار',
+    navStudio: 'استودیو انیمیشن',
+    navProfile: 'پروفایل',
+    today: 'امروز',
+    prevDay: 'روز قبل',
+    nextDay: 'روز بعد',
+    synced: 'همگام‌سازی ابری',
+    syncing: 'در حال همگام‌سازی...',
+    offline: 'حالت محلی',
+    quickAdd: 'ثبت قند خون',
+    latestGlucose: 'آخرین قند خون',
+    dailyAverage: 'میانگین امروز',
+    totalInsulin: 'کل انسولین روزانه',
+    bolusBasal: 'سریع‌الاثر / پایه',
+    totalCarbs: 'کربوهیدرات خالص',
+    totalProtein: 'پروتئین دریافتی',
+    glycemicScore: 'امتیاز پایداری قند خون',
+    glycemicScoreDesc: 'بررسی نوسانات قند خون به شما کمک می‌کند زمان تزریق انسولین و انرژی روزانه را بهینه کنید.',
+    bloodGlucoseCardTitle: 'قند خون',
+    bloodGlucoseCardDesc: 'ثبت قند ناشتا، قبل و بعد از غذا برای ماندن در محدوده ایمن و هدف.',
+    insulinCardTitle: 'انسولین و بار عروقی',
+    insulinCardDesc: 'ثبت دقیق واحد انسولین‌های کوتاه‌اثر و طولانی‌اثر با ساعت تزریق.',
+    nutritionCardTitle: 'تغذیه و هوش مصنوعی',
+    nutritionCardDesc: 'محاسبه کربوهیدرات، پروتئین و اثر گلیسمی غذاها از روی عکس یا نام غذا.',
+    fitnessCardTitle: 'شاخص فعالیت و متابولیسم',
+    fitnessCardDesc: 'تأثیر میزان فعالیت بدنی بر حساسیت به انسولین و تعادل قند خون.',
+    noReadingsToday: 'هنوز قند خونی برای این تاریخ ثبت نشده است.',
+    noMealsToday: 'هنوز وعده غذایی برای این تاریخ ثبت نشده است.',
+    addReading: 'ثبت قند خون و انسولین',
+    editReading: 'ویرایش ثبت',
+    glucoseValue: 'مقدار قند خون',
+    time: 'ساعت اندازه‌گیری',
+    context: 'زمان / وضعیت',
+    insulinSection: 'اطلاعات انسولین',
+    insulinCategory: 'دسته انسولین',
+    insulinType: 'نوع انسولین',
+    insulinTiming: 'زمان تزریق',
+    insulinUnits: 'واحد انسولین',
+    injectionTime: 'ساعت تزریق',
+    attachPhoto: 'آپلود عکس دستگاه یا آزمایش (اختیاری)',
+    notes: 'یادداشت / علائم',
+    notesPlaceholder: 'مثلاً پیاده‌روی ۳۰ دقیقه‌ای، احساس خستگی...',
+    save: 'ذخیره',
+    cancel: 'انصراف',
+    delete: 'حذف',
+    confirmDeleteTitle: 'حذف مورد؟',
+    confirmDeleteMsg: 'آیا از حذف این رکورد اطمینان دارید؟',
+    loadDemo: 'بارگذاری داده نمونه (۳۰ روز)',
+    clearDemo: 'پاک کردن داده‌های نمونه',
+    demoLoaded: 'داده‌های نمونه ۳۰ روزه بارگذاری شدند!',
+    demoCleared: 'داده‌های نمونه پاک شدند.',
+    dailyLogTable: 'جدول گزارش روزانه قند و انسولین',
+    date: 'تاریخ (شمسی / میلادی)',
+    glucose: 'قند خون',
+    insulin: 'انسولین',
+    photo: 'تصویر',
+    actions: 'عملیات',
+    inRange: 'در محدوده هدف',
+    high: 'قند بالا',
+    low: 'قند پایین',
+    ctxFasting: 'ناشتا',
+    ctxPreBreakfast: 'قبل از صبحانه',
+    ctxPostBreakfast: '۲ ساعت بعد صبحانه',
+    ctxPreLunch: 'قبل از ناهار',
+    ctxPostLunch: '۲ ساعت بعد ناهار',
+    ctxPreDinner: 'قبل از شام',
+    ctxPostDinner: '۲ ساعت بعد شام',
+    ctxBedtime: 'قبل از خواب',
+    ctxRandom: 'تصادفی',
+    insNone: 'بدون انسولین',
+    insShort: 'کوتاه‌اثر / سریع‌الاثر',
+    insLong: 'طولانی‌اثر (پایه)',
+    insCustom: 'سایر / دلخواه',
+    insNovoRapid: 'نوورپید (NovoRapid)',
+    insRegular: 'رگولار (Regular)',
+    insLantus: 'لانتوس (Lantus)',
+    timBeforeMeal: 'قبل از غذا',
+    timWithMeal: 'همراه غذا',
+    timCorrection: 'اصلاحی',
+    timBasal: 'پایه (Basal)',
+    mealBreakfast: 'صبحانه',
+    mealLunch: 'ناهار',
+    mealDinner: 'شام',
+    mealSnack: 'میان‌وعده',
+    iranianFoodsTitle: 'بانک غذاهای ایرانی و تغذیه',
+    searchFoodPlaceholder: 'جستجوی غذا (برنج، سنگک، قورمه‌سبزی، مرغ...)',
+    portion: 'تعداد سهم',
+    addToMeal: 'افزودن به جدول',
+    dailyMacroTable: 'جدول کربوهیدرات و پروتئین روزانه',
+    foodItem: 'غذا',
+    meal: 'وعده',
+    carbs: 'کربوهیدرات',
+    protein: 'پروتئین',
+    calories: 'انرژی',
+    aiAnalyzerTitle: 'تحلیلگر هوشمند غذا با هوش مصنوعی',
+    aiAnalyzerDesc: 'عکس غذا را آپلود کنید یا نام آن را بنویسید تا کربوهیدرات، پروتئین و اثر گلیسمی آن محاسبه شود.',
+    aiTextPlaceholder: 'مثلاً یک بشقاب زرشک‌پلو با مرغ و یک کاسه ماست...',
+    aiUploadFood: 'آپلود عکس غذا',
+    aiAnalyzeBtn: 'تحلیل هوشمند',
+    aiAnalyzing: 'در حال محاسبه...',
+    aiAddResult: 'افزودن به جدول روزانه',
+    aiDisclaimer: 'تخمین‌های هوش مصنوعی صرفاً جهت کمک به ثبت هستند؛ تنظیم دوز انسولین باید زیر نظر پزشک باشد.',
+    glycemicImpact: 'اثر گلیسمی',
+    giLow: 'پایین',
+    giMedium: 'متوسط',
+    giHigh: 'بالا',
+    chartHourly: 'ساعتی',
+    chart7Days: '۷ روز اخیر',
+    chart30Days: '۳۰ روز اخیر',
+    avgLine: 'میانگین',
+    targetRange: 'محدوده هدف',
+    overallAvg: 'میانگین کل',
+    timeInRange: 'درصد در محدوده هدف',
+    glycemicVar: 'نوسان قند (CV%)',
+    avgDailyInsulin: 'میانگین انسولین روزانه',
+    avgDailyCarbs: 'میانگین کربوهیدرات روزانه',
+    estHbA1c: 'تخمین HbA1c',
+    minMax: 'کمترین / بیشترین',
+    readingsCount: 'تعداد ثبت',
+    statsTable7: 'جدول آماری ۷ روز اخیر',
+    statsTable30: 'جدول آماری ۳۰ روز اخیر',
+    // Onboarding
+    obSkip: 'رد کردن',
+    obBack: 'قبلی',
+    obNext: 'بعدی',
+    obGetStarted: 'شروع کنید',
+    obStartApp: 'ورود به برنامه',
+    obReplay: 'اجرای مجدد صفحه ورود',
+    obWelcomeTitle: 'خوش آمدید!',
+    obWelcomeSub: 'همراه هوشمند شما برای کنترل دقیق‌تر قند خون و انسولین',
+    obAgeTitle: 'چند سالتان است؟',
+    obAgeSub: 'سن شما به دقیق‌تر شدن تحلیل‌های متابولیک کمک می‌کند',
+    obAgePlaceholder: 'سن خود را وارد کنید',
+    obYears: 'سال',
+    obGenderTitle: 'جنسیت شما چیست؟',
+    obGenderSub: 'با انتخاب جنسیت، کاراکترها و انیمیشن‌های برنامه شخصی‌سازی می‌شوند',
+    obHeightTitle: 'قد شما چقدر است؟',
+    obHeightSub: 'برای محاسبه دقیق شاخص توده بدنی (BMI)',
+    obWeightTitle: 'وزن شما چقدر است؟',
+    obWeightSub: 'روی ترازو بایستید — برای محاسبه دقیق‌تر نیاز روزانه',
+    obActivityTitle: 'میزان فعالیت بدنی روزانه؟',
+    obActivitySub: 'ورزش مستقیماً بر حساسیت به انسولین تأثیر می‌گذارد',
+    obUnitTitle: 'واحد قند خون را انتخاب کنید',
+    obUnitSub: 'استاندارد مورد نظر خود را انتخاب نمایید',
+    obCongratsTitle: 'تبریک می‌گوییم!',
+    obCongratsSub: 'همه چیز آماده است! بیایید با هم سلامتتان را کنترل کنیم',
+    // Studio
+    studioTitle: 'استودیو توسعه‌دهنده انیمیشن و گالری',
+    studioDesc: 'در این بخش می‌توانید کد SVG، فایل گیف (GIF) یا لینک انیمیشن سفارشی خود را روی هر بخش از صفحه ورود یا کارت‌های اصلی قرار دهید.',
+    studioTabSlots: 'مدیریت اسلات‌های انیمیشن (Dev)',
+    studioTabGallery: 'گالری عکس‌ها و گزارش‌ها',
+    slotLabel: 'انتخاب جایگاه انیمیشن',
+    animTypeSvg: 'کد SVG مستقیم',
+    animTypeUpload: 'آپلود گیف / تصویر / SVG',
+    animTypeUrl: 'لینک مستقیم تصویر یا گیف',
+    applyAnim: 'اعمال زنده انیمیشن',
+    resetAnim: 'بازگشت به انیمیشن پیش‌فرض',
+    customSlotName: 'شناسه اسلات جدید (اختیاری)',
+    addCustomSlot: 'ساخت اسلات جدید',
+    exportManifest: 'خروجی JSON انیمیشن‌ها',
+    mediaCaption: 'عنوان / توضیح',
+    mediaCategory: 'دسته‌بندی',
+    catAll: 'همه',
+    catMeal: 'عکس غذا',
+    catInsulin: 'انسولین',
+    catReport: 'آزمایش و گزارش',
+    catGif: 'گیف متحرک',
+    noMedia: 'هنوز فایلی آپلود نشده است.',
+    uploadMediaBtn: 'آپلود عکس یا گیف',
+    // Profile
+    profileTitle: 'پروفایل بالینی و تنظیمات',
+    fullName: 'نام و نام خانوادگی',
+    age: 'سن (سال)',
+    gender: 'جنسیت',
+    male: 'مرد',
+    female: 'زن',
+    other: 'سایر',
+    height: 'قد (سانتی‌متر)',
+    weight: 'وزن (کیلوگرم)',
+    activityLevel: 'سطح فعالیت بدنی',
+    actSedentary: 'کم‌تحرک',
+    actLight: 'سبک (۱-۲ روز)',
+    actModerate: 'متوسط (۳-۵ روز)',
+    actActive: 'فعال (۶-۷ روز)',
+    actAthlete: 'ورزشکار حرفه‌ای',
+    unitLabel: 'واحد قند خون',
+    targetMin: 'حداقل محدوده هدف (mg/dL)',
+    targetMax: 'حداکثر محدوده هدف (mg/dL)',
+    bmiLabel: 'شاخص توده بدنی (BMI)',
+    bmiUnder: 'کمبود وزن',
+    bmiNormal: 'وزن ایده‌آل',
+    bmiOver: 'اضافه وزن',
+    bmiObese: 'چاقی',
+    saveProfile: 'ذخیره پروفایل',
+    profileSaved: 'پروفایل با موفقیت ذخیره شد!',
+    backupSection: 'پشتیبان‌گیری و بازیابی (JSON)',
+    exportJson: 'خروجی JSON',
+    importJson: 'ورودی JSON',
+    unitU: 'واحد',
+    unitG: 'گرم',
+    unitKcal: 'کالری',
+  },
+};
+
+/* ============================================================================
+ * 4. NUTRITION DATABASE (IRANIAN + INTERNATIONAL CLINICAL ITEMS)
+ * ========================================================================== */
+const FOOD_DATABASE = [
+  { id: 'rice', nameFa: 'برنج پخته (۱۰۰ گرم / ۳ قاشق)', nameEn: 'Steamed White Rice (100g)', carbs: 28, protein: 2.7, calories: 130 },
+  { id: 'sangak', nameFa: 'نان سنگک (یک کف دست / ۳۰ گرم)', nameEn: 'Whole-Wheat Sangak Bread (30g)', carbs: 15, protein: 3.1, calories: 78 },
+  { id: 'barbari', nameFa: 'نان بربری (یک کف دست / ۳۰ گرم)', nameEn: 'Barbari Flatbread (30g)', carbs: 16, protein: 2.8, calories: 82 },
+  { id: 'lavash', nameFa: 'نان لواش (یک ورق / ۲۵ گرم)', nameEn: 'Lavash Bread (25g)', carbs: 14, protein: 2.2, calories: 68 },
+  { id: 'oats', nameFa: 'جو دوسر پخته (۱ کاسه)', nameEn: 'Rolled Oats, Cooked (1 cup)', carbs: 27, protein: 6, calories: 158 },
+  { id: 'ghormeh', nameFa: 'خورشت قورمه‌سبزی (۱ کاسه)', nameEn: 'Ghormeh Sabzi Herb Stew (1 bowl)', carbs: 14, protein: 16, calories: 250 },
+  { id: 'gheymeh', nameFa: 'خورشت قیمه (۱ کاسه)', nameEn: 'Gheymeh Split-Pea Stew (1 bowl)', carbs: 20, protein: 15, calories: 260 },
+  { id: 'fesenjan', nameFa: 'خورشت فسنجان (۱ کاسه)', nameEn: 'Fesenjan Walnut Stew (1 bowl)', carbs: 18, protein: 14, calories: 340 },
+  { id: 'koobideh', nameFa: 'کباب کوبیده (۱ سیخ / ۱۰۰ گرم)', nameEn: 'Kabab Koobideh (100g)', carbs: 2, protein: 18, calories: 265 },
+  { id: 'joojeh', nameFa: 'جوجه‌کباب زعفرانی (۱۵۰ گرم)', nameEn: 'Saffron Chicken Kabab (150g)', carbs: 1, protein: 34, calories: 230 },
+  { id: 'chicken', nameFa: 'سینه مرغ گریل (۱۰۰ گرم)', nameEn: 'Grilled Chicken Breast (100g)', carbs: 0, protein: 31, calories: 165 },
+  { id: 'salmon', nameFa: 'ماهی سالمون گریل (۱۵۰ گرم)', nameEn: 'Grilled Salmon Fillet (150g)', carbs: 0, protein: 30, calories: 280 },
+  { id: 'egg', nameFa: 'تخم‌مرغ آبپز (۱ عدد)', nameEn: 'Boiled Egg (1 large)', carbs: 0.6, protein: 6.3, calories: 78 },
+  { id: 'cheese', nameFa: 'پنیر سفید (۳۰ گرم)', nameEn: 'Feta / Persian White Cheese (30g)', carbs: 1.2, protein: 4.5, calories: 80 },
+  { id: 'yogurt', nameFa: 'ماست یونانی کم‌چرب (۲۰۰ گرم)', nameEn: 'Low-Fat Greek Yogurt (200g)', carbs: 8, protein: 18, calories: 130 },
+  { id: 'adasi', nameFa: 'عدسی (۱ کاسه / ۲۵۰ گرم)', nameEn: 'Persian Lentil Soup / Adasi (1 bowl)', carbs: 32, protein: 14, calories: 220 },
+  { id: 'ash', nameFa: 'آش رشته (۱ کاسه متوسط)', nameEn: 'Ash Reshteh Noodle Soup (1 bowl)', carbs: 42, protein: 11, calories: 285 },
+  { id: 'kashk', nameFa: 'کشک بادمجان (۱ کاسه)', nameEn: 'Kashke Bademjan Eggplant Dip', carbs: 16, protein: 9, calories: 225 },
+  { id: 'mirza', nameFa: 'میرزاقاسمی (۱ کاسه)', nameEn: 'Mirza Ghasemi Smoked Eggplant', carbs: 12, protein: 8, calories: 180 },
+  { id: 'quinoa', nameFa: 'کینوا پخته (۱ پیمانه)', nameEn: 'Cooked Quinoa (1 cup)', carbs: 39, protein: 8, calories: 222 },
+  { id: 'shirazi', nameFa: 'سالاد شیرازی (۱ کاسه)', nameEn: 'Shirazi Cucumber Tomato Salad', carbs: 7, protein: 1.2, calories: 35 },
+  { id: 'apple', nameFa: 'سیب (۱ عدد متوسط)', nameEn: 'Medium Apple (180g)', carbs: 25, protein: 0.5, calories: 95 },
+  { id: 'banana', nameFa: 'موز (۱ عدد متوسط)', nameEn: 'Medium Banana (118g)', carbs: 27, protein: 1.3, calories: 105 },
+  { id: 'dates', nameFa: 'خرما (۳ عدد)', nameEn: 'Medjool Dates (3 pcs)', carbs: 18, protein: 0.6, calories: 70 },
+  { id: 'almonds', nameFa: 'بادام خام (۱۵ عدد)', nameEn: 'Raw Almonds (15 pcs)', carbs: 3.5, protein: 4, calories: 105 },
+];
+
+/* ============================================================================
+ * 5. BUILT-IN ANIMATION SLOTS REGISTRY (DEVELOPER EXTENSIBLE)
+ * ========================================================================== */
+const ANIMATION_SLOT_CATALOG = [
+  { id: 'onboarding_welcome', labelEn: 'Onboarding: Welcome Glucometer', labelFa: 'ورود: دستگاه قند خون' },
+  { id: 'onboarding_age', labelEn: 'Onboarding: Age (3 Thinking Characters)', labelFa: 'ورود: سن (۳ کاراکتر در حال فکر)' },
+  { id: 'onboarding_gender_male', labelEn: 'Avatar: Male Character', labelFa: 'آواتار: کاراکتر آقا' },
+  { id: 'onboarding_gender_female', labelEn: 'Avatar: Female Character', labelFa: 'آواتار: کاراکتر خانم' },
+  { id: 'onboarding_gender_other', labelEn: 'Avatar: Other Character', labelFa: 'آواتار: کاراکتر سایر' },
+  { id: 'onboarding_height', labelEn: 'Onboarding: Height Measurement Scene', labelFa: 'ورود: صحنه اندازه‌گیری قد' },
+  { id: 'onboarding_weight', labelEn: 'Onboarding: Scale Weight Scene', labelFa: 'ورود: صحنه ترازو و وزن' },
+  { id: 'onboarding_activity', labelEn: 'Onboarding: Activity Character Scene', labelFa: 'ورود: انیمیشن فعالیت بدنی' },
+  { id: 'card_glucose', labelEn: 'Samsung Card: Blood Glucose Cells', labelFa: 'کارت قند خون (گلبول و گلوکز)' },
+  { id: 'card_energy', labelEn: 'Samsung Card: Glycemic Stability Orb', labelFa: 'کارت امتیاز پایداری (شعله انرژی)' },
+  { id: 'card_fitness', labelEn: 'Samsung Card: Metabolic Pentagons', labelFa: 'کارت فعالیت (پنج‌ضلعی‌های سبز)' },
+  { id: 'card_insulin', labelEn: 'Samsung Card: Insulin & Vascular', labelFa: 'کارت انسولین و عروق' },
+  { id: 'card_nutrition', labelEn: 'Samsung Card: Heart & Nutrition Rings', labelFa: 'کارت تغذیه و حلقه‌ها' },
+];
+
+/**
+ * Universal AnimationSlot Wrapper:
+ * If the developer has registered a custom SVG, GIF, or URL for `slotId`, renders it cleanly.
+ * Otherwise falls back to the rich built-in animated SVG React element (`fallback`).
+ */
+function AnimationSlot({ slotId, customAnimations, fallback, className = '' }) {
+  const custom = customAnimations?.[slotId];
+  if (custom) {
+    if (custom.type === 'svg' && custom.content) {
+      return (
+        <div
+          className={`flex items-center justify-center overflow-hidden ${className}`}
+          dangerouslySetInnerHTML={{ __html: custom.content }}
+        />
+      );
+    }
+    if ((custom.type === 'upload' || custom.type === 'url') && custom.content) {
+      return (
+        <div className={`flex items-center justify-center overflow-hidden ${className}`}>
+          <img
+            src={custom.content}
+            alt={slotId}
+            className="max-h-full max-w-full object-contain rounded-2xl gp-float-slow"
+          />
+        </div>
+      );
+    }
+  }
+  return <div className={`flex items-center justify-center ${className}`}>{fallback}</div>;
+}
+
+/* ============================================================================
+ * 6. SAMSUNG HEALTH STYLE 3D-SHADED ANIMATED CARD SVGs
+ * ========================================================================== */
+const CardAnimGlucose = () => (
+  <svg viewBox="0 0 150 110" className="w-36 h-28 overflow-visible">
+    <defs>
+      <radialGradient id="rbc1" cx="35%" cy="30%" r="65%">
+        <stop offset="0%" stopColor="#FF7A45" />
+        <stop offset="55%" stopColor="#E13218" />
+        <stop offset="100%" stopColor="#8E1000" />
+      </radialGradient>
+      <radialGradient id="glucoOrb" cx="30%" cy="30%" r="70%">
+        <stop offset="0%" stopColor="#FFFDE0" />
+        <stop offset="60%" stopColor="#FDE68A" />
+        <stop offset="100%" stopColor="#E5A93B" />
+      </radialGradient>
+    </defs>
+    {/* Large Red Blood Cell 1 */}
+    <g className="gp-float-slow">
+      <ellipse cx="62" cy="54" rx="28" ry="26" fill="url(#rbc1)" />
+      <ellipse cx="62" cy="54" rx="14" ry="12" fill="#A61907" opacity="0.45" />
+    </g>
+    {/* Red Blood Cell 2 tilted */}
+    <g className="gp-float-med">
+      <ellipse cx="115" cy="64" rx="24" ry="18" transform="rotate(-18 115 64)" fill="url(#rbc1)" />
+      <ellipse cx="115" cy="64" rx="11" ry="8" transform="rotate(-18 115 64)" fill="#8E1000" opacity="0.4" />
+    </g>
+    {/* Floating Golden Glucose Molecules */}
+    <circle cx="44" cy="28" r="10.5" fill="url(#glucoOrb)" className="gp-float-fast" />
+    <circle cx="82" cy="76" r="11.5" fill="url(#glucoOrb)" className="gp-float-slow" />
+    <circle cx="122" cy="29" r="9.5" fill="url(#glucoOrb)" className="gp-float-med" />
+  </svg>
+);
+
+const CardAnimEnergy = () => (
+  <svg viewBox="0 0 120 120" className="w-28 h-28 overflow-visible">
+    <defs>
+      <radialGradient id="energyFlame" cx="50%" cy="62%" r="52%">
+        <stop offset="0%" stopColor="#FF8A00" />
+        <stop offset="45%" stopColor="#FACC15" />
+        <stop offset="78%" stopColor="#34D399" />
+        <stop offset="100%" stopColor="#38BDF8" stopOpacity="0.15" />
+      </radialGradient>
+    </defs>
+    <circle cx="60" cy="66" r="42" fill="#38BDF8" opacity="0.22" className="gp-pulse-soft" />
+    <path
+      d="M60 16 C75 34, 96 46, 94 72 C92 92, 76 104, 60 104 C44 104, 28 92, 26 72 C24 46, 46 34, 60 16 Z"
+      fill="url(#energyFlame)"
+      className="gp-flame-sway"
+    />
+    <ellipse cx="60" cy="78" rx="16" ry="13" fill="#FFF7D6" opacity="0.45" className="gp-pulse-soft" />
+  </svg>
+);
+
+const CardAnimFitness = () => (
+  <svg viewBox="0 0 130 120" className="w-32 h-28 overflow-visible">
+    <defs>
+      <linearGradient id="pentGlow" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stopColor="#6EE7B7" stopOpacity="0.9" />
+        <stop offset="100%" stopColor="#047857" stopOpacity="0.8" />
+      </linearGradient>
+    </defs>
+    <g className="gp-spin-gentle" style={{ transformOrigin: '65px 60px' }}>
+      <polygon points="65,8 115,44 96,104 34,104 15,44" fill="#065F46" opacity="0.4" rx="8" />
+    </g>
+    <g className="gp-pulse-soft" style={{ transformOrigin: '65px 60px' }}>
+      <polygon points="65,20 103,48 89,92 41,92 27,48" fill="#10B981" opacity="0.55" />
+      <polygon points="65,33 90,52 80,82 50,82 40,52" fill="url(#pentGlow)" />
+    </g>
+  </svg>
+);
+
+const CardAnimInsulin = () => (
+  <svg viewBox="0 0 140 110" className="w-32 h-28 overflow-visible">
+    <defs>
+      <linearGradient id="vascTube" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stopColor="#F9A8D4" />
+        <stop offset="100%" stopColor="#BE185D" />
+      </linearGradient>
+    </defs>
+    <g className="gp-float-slow">
+      <path d="M58 22 L124 14 L106 86 L46 68 Z" fill="url(#vascTube)" opacity="0.7" />
+      <ellipse cx="52" cy="45" rx="14" ry="26" transform="rotate(-14 52 45)" fill="#831843" opacity="0.75" />
+      <ellipse cx="52" cy="45" rx="9" ry="18" transform="rotate(-14 52 45)" fill="#F472B6" />
+    </g>
+    <ellipse cx="28" cy="70" rx="11" ry="18" transform="rotate(18 28 70)" fill="#DB2777" className="gp-float-fast" />
+    <circle cx="88" cy="52" r="9" fill="#FCE7F3" opacity="0.9" className="gp-pulse-soft" />
+  </svg>
+);
+
+const CardAnimHeartRings = () => (
+  <svg viewBox="0 0 120 110" className="w-24 h-24 overflow-visible">
+    <g className="gp-pulse-soft" style={{ transformOrigin: '60px 55px' }}>
+      <path
+        d="M60 95 C25 70, 14 48, 22 30 C29 14, 48 16, 60 30 C72 16, 91 14, 98 30 C106 48, 95 70, 60 95 Z"
+        fill="none"
+        stroke="#86EFAC"
+        strokeWidth="7"
+        strokeLinecap="round"
+      />
+      <path
+        d="M60 83 C34 64, 26 48, 32 35 C37 24, 51 25, 60 36 C69 25, 83 24, 88 35 C94 48, 86 64, 60 83 Z"
+        fill="none"
+        stroke="#7DD3FC"
+        strokeWidth="6.5"
+        strokeLinecap="round"
+      />
+      <path
+        d="M60 72 C42 58, 37 47, 42 39 C46 32, 54 33, 60 41 C66 33, 74 32, 78 39 C83 47, 78 58, 60 72 Z"
+        fill="none"
+        stroke="#D8B4FE"
+        strokeWidth="6"
+        strokeLinecap="round"
+      />
+    </g>
+  </svg>
+);
+
+const GlucoPulseLogo = ({ size = 36 }) => (
+  <svg width={size} height={size} viewBox="0 0 44 44" fill="none" className="shrink-0">
+    <defs>
+      <linearGradient id="gpDrop" x1="8" y1="4" x2="36" y2="40" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#F87171" />
+        <stop offset="100%" stopColor="#DC4C3E" />
+      </linearGradient>
+    </defs>
+    <rect width="44" height="44" rx="14" fill="#FFF1EE" stroke="#F8D2CA" strokeWidth="1.2" />
+    <path
+      d="M22 7 C22 7 11 19 11 26.5 C11 32.8 15.9 37.5 22 37.5 C28.1 37.5 33 32.8 33 26.5 C33 19 22 7 22 7 Z"
+      fill="url(#gpDrop)"
+      className="gp-pulse-soft"
+      style={{ transformOrigin: '22px 24px' }}
+    />
+    <path
+      d="M14.5 26.5 H18.5 L20.5 21.5 L23 30.5 L25 26.5 H29.5"
+      stroke="#FFFFFF"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+/* ============================================================================
+ * 7. ONBOARDING CHARACTER & SCENE SVGs (GENDER-ADAPTIVE + 3 THINKING IN AGE)
+ * ========================================================================== */
+
+/** Reusable Head/Bust Avatar for Male, Female, and Other */
+function CharacterAvatarSVG({ gender = 'male', thinking = false, size = 110, animated = true }) {
+  const palettes = {
+    male: {
+      shirt: '#374151',
+      shirtLight: '#4B5563',
+      bg: '#E8EFFA',
+      hair: '#3B2F2F',
+      skin: '#FAD3B8',
+      blush: '#F4A28C',
+    },
+    female: {
+      shirt: '#F2B8B5',
+      shirtLight: '#F8D1CE',
+      bg: '#FCEBF0',
+      hair: '#2D2424',
+      skin: '#FCE0CC',
+      blush: '#F4978E',
+    },
+    other: {
+      shirt: '#8E83B8',
+      shirtLight: '#A89ED1',
+      bg: '#EFEAFA',
+      hair: '#322B3A',
+      skin: '#F6CFB4',
+      blush: '#E5989B',
+    },
+  };
+  const p = palettes[gender] || palettes.male;
+
+  return (
+    <svg width={size} height={size} viewBox="0 0 120 128" fill="none" className={animated ? 'gp-float-gentle' : ''}>
+      {/* Soft Aura */}
+      <circle cx="60" cy="64" r="52" fill={p.bg} />
+
+      {/* Back Hair for Female & Other */}
+      {gender === 'female' && (
+        <path d="M27 52 C24 76, 26 98, 34 106 L86 106 C94 98, 96 76, 93 52 C92 26, 28 26, 27 52 Z" fill={p.hair} />
+      )}
+      {gender === 'other' && (
+        <path
+          d="M25 56 C20 68, 25 84, 34 88 C32 74, 34 62, 36 54 L84 54 C86 62, 88 74, 86 88 C95 84, 100 68, 95 56 C96 34, 82 22, 60 22 C38 22, 24 34, 25 56 Z"
+          fill={p.hair}
+        />
+      )}
+
+      {/* Shoulders & Shirt */}
+      <path d="M22 124 C24 98, 40 90, 60 90 C80 90, 96 98, 98 124 Z" fill={p.shirt} />
+      <path d="M48 90 C52 97, 68 97, 72 90" stroke={p.shirtLight} strokeWidth="3" fill="none" />
+
+      {/* Neck */}
+      <rect x="52" y="76" width="16" height="17" rx="6" fill={p.skin} />
+
+      {/* Ears */}
+      <circle cx="35" cy="58" r="5.5" fill={p.skin} />
+      <circle cx="85" cy="58" r="5.5" fill={p.skin} />
+      {gender === 'other' && (
+        <>
+          <circle cx="34" cy="64" r="2.2" fill="#FBBF24" />
+          <circle cx="86" cy="64" r="2.2" fill="#FBBF24" />
+        </>
+      )}
+
+      {/* Face */}
+      <rect x="37" y="32" width="46" height="50" rx="22" fill={p.skin} />
+
+      {/* Blush */}
+      <ellipse cx="46" cy="64" rx="4.5" ry="2.5" fill={p.blush} opacity="0.45" />
+      <ellipse cx="74" cy="64" rx="4.5" ry="2.5" fill={p.blush} opacity="0.45" />
+
+      {/* Front Hair Styles */}
+      {gender === 'male' && (
+        <path
+          d="M34 50 C32 30, 44 20, 62 21 C79 22, 89 33, 86 50 C81 42, 74 37, 66 39 C60 35, 50 37, 45 43 C40 41, 36 45, 34 50 Z"
+          fill={p.hair}
+        />
+      )}
+      {gender === 'female' && (
+        <path
+          d="M35 49 C36 28, 48 22, 60 22 C72 22, 84 28, 85 49 C78 40, 70 34, 60 36 C50 34, 42 40, 35 49 Z"
+          fill={p.hair}
+        />
+      )}
+      {gender === 'other' && (
+        <path
+          d="M32 51 C31 32, 42 22, 60 22 C78 22, 89 32, 88 51 C82 41, 74 38, 67 42 C60 36, 52 38, 46 43 C40 39, 36 44, 32 51 Z"
+          fill={p.hair}
+        />
+      )}
+
+      {/* Eyebrows */}
+      <path
+        d={thinking ? 'M45 47 Q50 43 55 46' : 'M45 48 Q50 45 55 48'}
+        stroke={p.hair}
+        strokeWidth="2.2"
+        strokeLinecap="round"
+      />
+      <path
+        d={thinking ? 'M65 45 Q70 42 75 46' : 'M65 48 Q70 45 75 48'}
+        stroke={p.hair}
+        strokeWidth="2.2"
+        strokeLinecap="round"
+      />
+
+      {/* Eyes (Animated Blink / Thinking Upward Gaze) */}
+      <g className="gp-blink" style={{ transformOrigin: '60px 56px' }}>
+        <circle cx={thinking ? 51 : 50} cy={thinking ? 54.5 : 56} r="2.8" fill="#1F2937" />
+        <circle cx={thinking ? 71 : 70} cy={thinking ? 54.5 : 56} r="2.8" fill="#1F2937" />
+        <circle cx={thinking ? 52 : 51} cy={thinking ? 53.5 : 55} r="0.9" fill="#FFFFFF" />
+        <circle cx={thinking ? 72 : 71} cy={thinking ? 53.5 : 55} r="0.9" fill="#FFFFFF" />
+      </g>
+
+      {/* Nose */}
+      <path d="M60 58 L59 63 L62 63" stroke="#D19A7C" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+
+      {/* Mouth (Thoughtful vs Warm Smile) */}
+      {thinking ? (
+        <path d="M55 71 Q60 69 65 71" stroke="#9A5B4C" strokeWidth="2" strokeLinecap="round" />
+      ) : (
+        <path d="M53 69 Q60 75 67 69" stroke="#9A5B4C" strokeWidth="2.2" strokeLinecap="round" />
+      )}
+
+      {/* Thinking Hand on Chin */}
+      {thinking && (
+        <g className="gp-think-hand">
+          <path
+            d="M46 116 L54 84 C55 80, 62 79, 64 83 L60 95 L56 118 Z"
+            fill={p.skin}
+            stroke="#E3B394"
+            strokeWidth="1.2"
+          />
+          <circle cx="59" cy="82" r="4.2" fill={p.skin} />
+        </g>
+      )}
+    </svg>
+  );
+}
+
+/** Step 1: Welcome Glucometer + Pulsing Heartbeat Droplet */
+const OnboardingWelcomeArt = () => (
+  <div className="flex flex-col items-center gap-3">
+    <svg width="230" height="190" viewBox="0 0 230 190" fill="none">
+      {/* Soft Pastel Blob */}
+      <ellipse cx="115" cy="148" rx="92" ry="26" fill="#E3ECF8" />
+      <circle cx="110" cy="96" r="68" fill="#EDF3FB" />
+
+      {/* Glucometer Body */}
+      <g className="gp-float-gentle" style={{ transformOrigin: '105px 100px' }}>
+        <rect
+          x="56"
+          y="36"
+          width="94"
+          height="118"
+          rx="26"
+          transform="rotate(-9 103 95)"
+          fill="#4A5D7A"
+          stroke="#2E3D54"
+          strokeWidth="2.5"
+        />
+        <rect
+          x="65"
+          y="46"
+          width="76"
+          height="98"
+          rx="19"
+          transform="rotate(-9 103 95)"
+          fill="#3E506B"
+        />
+        {/* LCD Screen */}
+        <rect
+          x="74"
+          y="56"
+          width="58"
+          height="46"
+          rx="10"
+          transform="rotate(-9 103 79)"
+          fill="#EBF2FA"
+          stroke="#CBD5E1"
+          strokeWidth="2"
+        />
+        <g transform="rotate(-9 103 79)">
+          <text x="103" y="81" textAnchor="middle" fill="#1E293B" fontSize="22" fontWeight="800" fontFamily="Inter, sans-serif">
+            98
+          </text>
+          <text x="103" y="95" textAnchor="middle" fill="#64748B" fontSize="9.5" fontWeight="600" fontFamily="Inter, sans-serif">
+            mg/dL
+          </text>
+        </g>
+        {/* Meter Buttons */}
+        <circle cx="109" cy="122" r="7" fill="#5D7496" />
+        <circle cx="91" cy="125" r="4" fill="#5D7496" />
+        <circle cx="127" cy="119" r="4" fill="#5D7496" />
+        {/* Test Strip */}
+        <rect x="110" y="148" width="12" height="24" rx="3" transform="rotate(-9 116 160)" fill="#FFFFFF" stroke="#94A3B8" strokeWidth="1.5" />
+        <rect x="113" y="160" width="6" height="8" rx="1.5" transform="rotate(-9 116 164)" fill="#CBD5E1" />
+      </g>
+
+      {/* Animated Blood Droplet */}
+      <g className="gp-float-fast">
+        <path
+          d="M174 96 C174 96 155 120 155 133 C155 144 163.5 152 174 152 C184.5 152 193 144 193 133 C193 120 174 96 174 96 Z"
+          fill="#D95D48"
+        />
+        <path
+          d="M166 131 C166 125 170 119 172 115"
+          stroke="#FCA5A5"
+          strokeWidth="3"
+          strokeLinecap="round"
+          opacity="0.7"
+        />
+      </g>
+    </svg>
+  </div>
+);
+
+/** Step 2: Age Step — ALL THREE CHARACTERS (Male, Female, Other) THINKING TOGETHER */
+const OnboardingAgeAllThreeThinking = () => (
+  <div className="relative flex items-end justify-center gap-1 sm:gap-3 py-2">
+    {/* Floating Animated Question Marks */}
+    <span className="absolute -top-1 left-6 sm:left-12 text-2xl font-extrabold text-[#64748B] gp-float-fast select-none">?</span>
+    <span className="absolute -top-3 right-10 sm:right-16 text-3xl font-extrabold text-[#3B82F6] gp-float-med select-none">?</span>
+    <span className="absolute top-6 left-1/2 -translate-x-1/2 text-xl font-extrabold text-[#8B5CF6] gp-float-slow select-none">?</span>
+
+    <div className="transform -rotate-2 scale-90 sm:scale-95">
+      <CharacterAvatarSVG gender="female" thinking={true} size={96} />
+    </div>
+    <div className="z-10 transform scale-105">
+      <CharacterAvatarSVG gender="male" thinking={true} size={112} />
+    </div>
+    <div className="transform rotate-2 scale-90 sm:scale-95">
+      <CharacterAvatarSVG gender="other" thinking={true} size={96} />
+    </div>
+  </div>
+);
+
+/** Step 4: Height Scene — Adapts dynamically to selected Gender (Male / Female / Other) */
+const OnboardingHeightArt = ({ gender = 'male', height = 172 }) => {
+  const clampedH = Math.max(120, Math.min(210, Number(height) || 172));
+  const barY = 78 - ((clampedH - 120) / 90) * 44; // Dynamic stadiometer caliper height
+  const shirtMap = { male: '#374151', female: '#F2B8B5', other: '#8E83B8' };
+  const pantsMap = { male: '#1F2937', female: '#4B5563', other: '#4C1D95' };
+  const hairMap = { male: '#3B2F2F', female: '#2D2424', other: '#322B3A' };
+
+  return (
+    <svg width="240" height="205" viewBox="0 0 240 205" fill="none">
+      <ellipse cx="120" cy="186" rx="95" ry="14" fill="#E6EEF9" />
+      <circle cx="118" cy="108" r="76" fill="#F0F5FC" />
+
+      {/* Stadiometer Pole */}
+      <rect x="64" y="24" width="8" height="162" rx="3" fill="#CBD5E1" stroke="#64748B" strokeWidth="1.5" />
+      <rect x="52" y="182" width="46" height="7" rx="3" fill="#475569" />
+      {/* Dynamic Sliding Measurement Arm */}
+      <g style={{ transition: 'transform 0.35s ease', transform: `translateY(${barY - 38}px)` }}>
+        <rect x="60" y="36" width="46" height="5" rx="2.5" fill="#3B82F6" />
+        <circle cx="68" cy="38.5" r="4" fill="#1D4ED8" />
+      </g>
+
+      {/* Standing Character (Gender-Adaptive) */}
+      <g className="gp-float-gentle" style={{ transformOrigin: '94px 120px' }}>
+        {/* Hair */}
+        {gender === 'female' && <path d="M81 55 C79 72, 82 82, 86 84 L102 84 C106 82, 109 72, 107 55 Z" fill={hairMap.female} />}
+        {gender === 'other' && <circle cx="94" cy="56" r="16" fill={hairMap.other} />}
+        {/* Head */}
+        <circle cx="94" cy="56" r="12" fill="#FAD3B8" />
+        <path d="M82 52 C84 42, 104 42, 106 52 C100 47, 88 47, 82 52 Z" fill={hairMap[gender]} />
+        {/* Body */}
+        <rect x="82" y="70" width="24" height="44" rx="9" fill={shirtMap[gender]} />
+        {/* Arms */}
+        <rect x="76" y="74" width="6" height="36" rx="3" fill="#FAD3B8" />
+        <rect x="106" y="74" width="6" height="36" rx="3" fill="#FAD3B8" />
+        {/* Legs */}
+        <rect x="84" y="112" width="9" height="68" rx="4" fill={pantsMap[gender]} />
+        <rect x="95" y="112" width="9" height="68" rx="4" fill={pantsMap[gender]} />
+        {/* Shoes */}
+        <ellipse cx="88" cy="180" rx="6" ry="3.5" fill="#334155" />
+        <ellipse cx="100" cy="180" rx="6" ry="3.5" fill="#334155" />
+      </g>
+
+      {/* Clinician / Doctor Taking Measurement */}
+      <g>
+        <circle cx="164" cy="64" r="12" fill="#FCE0CC" />
+        <path d="M152 62 C152 48, 176 48, 176 62 C170 55, 158 55, 152 62 Z" fill="#4A3528" />
+        {/* White Lab Coat */}
+        <path d="M148 80 C148 76, 180 76, 180 80 L184 142 L144 142 Z" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="1.5" />
+        {/* Raising Hand Pointing to Stadiometer */}
+        <path d="M150 86 L128 62" stroke="#FFFFFF" strokeWidth="7" strokeLinecap="round" />
+        <circle cx="126" cy="59" r="4" fill="#FCE0CC" />
+        {/* Clipboard */}
+        <rect x="150" y="96" width="16" height="22" rx="3" fill="#334155" />
+        <rect x="153" y="100" width="10" height="14" rx="1" fill="#F8FAFC" />
+        {/* Legs */}
+        <rect x="154" y="142" width="8" height="38" rx="3" fill="#334155" />
+        <rect x="166" y="142" width="8" height="38" rx="3" fill="#334155" />
+      </g>
+
+      {/* Height Badge */}
+      <g>
+        <rect x="14" y="54" width="44" height="22" rx="11" fill="#3A4E6C" />
+        <text x="36" y="68" textAnchor="middle" fill="#FFFFFF" fontSize="10" fontWeight="700" fontFamily="Inter, sans-serif">
+          {clampedH}cm
+        </text>
+      </g>
+    </svg>
+  );
+};
+
+/** Step 5: Weight Scale Scene — Adapts Pants/Accent Color to Gender + Live Digital Readout */
+const OnboardingWeightArt = ({ gender = 'male', weight = 75 }) => {
+  const pantsColor = gender === 'female' ? '#6D597A' : gender === 'other' ? '#5B4B8A' : '#334155';
+  const sockColor = gender === 'female' ? '#FCE7F3' : gender === 'other' ? '#EDE9FE' : '#F3F4F6';
+  const displayWeight = Number(weight) ? Number(weight).toFixed(1) : '75.0';
+
+  return (
+    <svg width="230" height="190" viewBox="0 0 230 190" fill="none">
+      <ellipse cx="115" cy="112" rx="92" ry="64" fill="#E8EFFA" />
+      {/* Digital Scale Base */}
+      <rect x="44" y="50" width="142" height="118" rx="22" fill="#475569" stroke="#334155" strokeWidth="3" />
+      <rect x="52" y="58" width="126" height="102" rx="16" fill="#64748B" />
+      {/* Digital LCD Readout */}
+      <rect x="78" y="124" width="74" height="26" rx="7" fill="#1E293B" stroke="#94A3B8" strokeWidth="1.5" />
+      <text x="115" y="142" textAnchor="middle" fill="#FFFFFF" fontSize="15" fontWeight="800" fontFamily="Inter, sans-serif">
+        {displayWeight} <tspan fontSize="9.5" fill="#93C5FD">kg</tspan>
+      </text>
+
+      {/* Legs & Feet Stepping On Scale */}
+      <g className="gp-weight-step">
+        <path d="M72 8 L96 8 L98 62 L70 62 Z" fill={pantsColor} />
+        <path d="M134 8 L158 8 L160 62 L132 62 Z" fill={pantsColor} />
+        {/* Left & Right Feet */}
+        <path d="M72 60 C68 85, 70 112, 84 114 C98 116, 102 90, 96 60 Z" fill={sockColor} stroke="#CBD5E1" strokeWidth="1.5" />
+        <path d="M134 60 C128 90, 132 116, 146 114 C160 112, 162 85, 158 60 Z" fill={sockColor} stroke="#CBD5E1" strokeWidth="1.5" />
+      </g>
+
+      {/* Motion Sparkles */}
+      <path d="M194 94 L204 88 M196 105 L208 104" stroke="#3B82F6" strokeWidth="2.5" strokeLinecap="round" className="gp-pulse-soft" />
+    </svg>
+  );
+};
+
+/** Step 6: Activity Level Scene — Selected Gender Character with Animated Metabolic Rings */
+const OnboardingActivityArt = ({ gender = 'male', activityLevel = 'moderate' }) => {
+  const speedClass =
+    activityLevel === 'athlete' || activityLevel === 'active'
+      ? 'gp-float-fast'
+      : activityLevel === 'sedentary'
+      ? 'gp-float-slow'
+      : 'gp-float-med';
+
+  return (
+    <div className="relative flex items-center justify-center py-2">
+      <div className={`absolute w-36 h-36 rounded-full border-4 border-dashed border-[#34D399]/50 gp-spin-gentle`} />
+      <div className={speedClass}>
+        <CharacterAvatarSVG gender={gender} thinking={false} size={116} animated={false} />
+      </div>
+      <div className="absolute -bottom-1 bg-[#10B981] text-white text-[11px] font-bold px-3 py-1 rounded-full shadow-md">
+        {activityLevel.toUpperCase()}
+      </div>
+    </div>
+  );
+};
+
+/** Step 7: Confetti Party Popper for Congratulations */
+const OnboardingConfettiArt = () => (
+  <svg width="210" height="86" viewBox="0 0 210 86" fill="none" className="mx-auto">
+    <g className="gp-float-gentle">
+      <path d="M96 72 L114 26 L142 54 Z" fill="#FBBF24" stroke="#D97706" strokeWidth="2" strokeLinejoin="round" />
+      <path d="M104 52 L126 62 M110 38 L134 50" stroke="#F59E0B" strokeWidth="2.5" />
+    </g>
+    {/* Animated Confetti Particles */}
+    <circle cx="64" cy="28" r="4" fill="#3B82F6" className="gp-float-fast" />
+    <circle cx="162" cy="24" r="4.5" fill="#EC4899" className="gp-float-med" />
+    <circle cx="80" cy="54" r="3.5" fill="#10B981" className="gp-float-slow" />
+    <circle cx="152" cy="58" r="4" fill="#8B5CF6" className="gp-float-fast" />
+    <rect x="44" y="42" width="8" height="8" rx="2" transform="rotate(24 44 42)" fill="#F97316" className="gp-float-med" />
+    <rect x="176" y="40" width="8" height="8" rx="2" transform="rotate(-18 176 40)" fill="#38BDF8" className="gp-float-fast" />
+    <path d="M132 14 L138 20 M138 14 L132 20" stroke="#F59E0B" strokeWidth="2.5" strokeLinecap="round" className="gp-pulse-soft" />
+    <path d="M78 16 L84 22 M84 16 L78 22" stroke="#10B981" strokeWidth="2.5" strokeLinecap="round" className="gp-pulse-soft" />
+  </svg>
+);
+
+/* ============================================================================
+ * 8. CLINICAL HELPERS, COMPRESSION & GEMINI AI ANALYZER
+ * ========================================================================== */
+function formatGlucose(mgdl, unit = 'mg/dL') {
+  if (mgdl === null || mgdl === undefined || isNaN(mgdl)) return '--';
+  if (unit === 'mmol/L') return (Number(mgdl) / 18.0182).toFixed(1);
+  return Math.round(Number(mgdl)).toString();
+}
+
+function getGlucoseStatusColor(val, minTarget = 70, maxTarget = 140) {
+  if (val < minTarget) return '#0EA5E9'; // Hypo Cyan-Blue
+  if (val > maxTarget) return '#E11D48'; // Hyper Rose-Red
+  return '#10B981'; // Optimal Emerald
+}
+
+function compressImageFile(file, maxWidth = 640, quality = 0.75) {
+  return new Promise((resolve, reject) => {
+    if (file.type === 'image/gif' || file.type === 'image/svg+xml') {
+      if (file.size > 750 * 1024) {
+        reject(new Error('FILE_TOO_LARGE'));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        let w = img.width;
+        let h = img.height;
+        if (w > maxWidth) {
+          h = Math.round((h * maxWidth) / w);
+          w = maxWidth;
+        }
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.onerror = reject;
+      img.src = e.target.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+async function analyzeMealWithGemini(textDescription, base64DataUrl) {
+  const apiKey = '';
+  const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${apiKey}`;
+
+  const parts = [
+    {
+      text: `You are a board-certified clinical diabetes nutritionist.
+Analyze this meal ${textDescription ? `description: "${textDescription}"` : ''} ${base64DataUrl ? 'and image' : ''}.
+Estimate accurate Carbohydrates (g), Protein (g), Calories (kcal), and Glycemic Impact ("low", "medium", or "high").
+Return concise clinical notes in English (noteEn) and Persian (noteFa), plus meal names (nameEn, nameFa).`,
+    },
+  ];
+
+  if (base64DataUrl) {
+    const match = base64DataUrl.match(/^data:(image\/[a-zA-Z+]+);base64,(.+)$/);
+    if (match) {
+      parts.push({ inlineData: { mimeType: match[1], data: match[2] } });
+    }
+  }
+
+  const payload = {
+    contents: [{ role: 'user', parts }],
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: 'OBJECT',
+        properties: {
+          nameEn: { type: 'STRING' },
+          nameFa: { type: 'STRING' },
+          carbs: { type: 'NUMBER' },
+          protein: { type: 'NUMBER' },
+          calories: { type: 'NUMBER' },
+          glycemicImpact: { type: 'STRING' },
+          noteEn: { type: 'STRING' },
+          noteFa: { type: 'STRING' },
+        },
+        required: ['nameEn', 'nameFa', 'carbs', 'protein', 'calories', 'glycemicImpact'],
+      },
+    },
+  };
+
+  let lastErr = null;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const res = await fetch(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      const text = json?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (!text) throw new Error('Empty AI response');
+      return JSON.parse(text);
+    } catch (e) {
+      lastErr = e;
+      await new Promise((r) => setTimeout(r, Math.pow(2, i) * 1000));
+    }
+  }
+  throw lastErr;
+}
+
+const DEFAULT_PROFILE = {
+  fullName: '',
+  age: 29,
+  gender: 'male',
+  height: 175,
+  weight: 76,
+  activityLevel: 'moderate',
+  unit: 'mg/dL',
+  targetMin: 70,
+  targetMax: 140,
+  onboarded: false,
+};
+
+function generate30DaysDemoData() {
+  const today = getTodayISO();
+  const demoLogs = [];
+  const demoMeals = [];
+  const slots = [
+    { time: '07:30', ctx: 'ctxFasting', insCat: 'insShort', insType: 'insNovoRapid', insTiming: 'timBeforeMeal', units: 6 },
+    { time: '10:00', ctx: 'ctxPostBreakfast', insCat: 'insNone', insType: '', insTiming: '', units: 0 },
+    { time: '13:15', ctx: 'ctxPreLunch', insCat: 'insShort', insType: 'insNovoRapid', insTiming: 'timBeforeMeal', units: 8 },
+    { time: '19:45', ctx: 'ctxPreDinner', insCat: 'insShort', insType: 'insRegular', insTiming: 'timBeforeMeal', units: 6 },
+    { time: '22:30', ctx: 'ctxBedtime', insCat: 'insLong', insType: 'insLantus', insTiming: 'timBasal', units: 16 },
+  ];
+
+  for (let d = 29; d >= 0; d--) {
+    const dateISO = shiftDateISO(today, -d);
+    const count = d === 0 ? 4 : 3 + (d % 3);
+    for (let i = 0; i < count; i++) {
+      const s = slots[i % slots.length];
+      let base = 112 + Math.sin(d * 0.65 + i) * 26 + (i === 1 ? 22 : 0);
+      if (d % 7 === 2 && i === 1) base = 186;
+      if (d % 9 === 4 && i === 0) base = 65;
+      const glucose = Math.round(Math.max(58, Math.min(230, base + (Math.random() * 14 - 7))));
+
+      demoLogs.push({
+        id: `demo-log-${dateISO}-${i}`,
+        date: dateISO,
+        time: s.time,
+        glucose,
+        context: s.ctx,
+        insulinCategory: s.insCat,
+        insulinType: s.insType,
+        insulinTiming: s.insTiming,
+        insulinUnits: s.units,
+        injectionTime: s.units > 0 ? s.time : '',
+        notes: '',
+        photo: '',
+        isDemo: true,
+        createdAt: Date.now() - d * 86400000 + i * 3600000,
+      });
+    }
+    const f1 = FOOD_DATABASE[1];
+    const f2 = FOOD_DATABASE[5 + (d % 5)];
+    const f3 = FOOD_DATABASE[0];
+    demoMeals.push(
+      {
+        id: `demo-meal-${dateISO}-1`,
+        date: dateISO,
+        mealType: 'mealBreakfast',
+        nameFa: f1.nameFa,
+        nameEn: f1.nameEn,
+        portion: 2,
+        carbs: f1.carbs * 2,
+        protein: f1.protein * 2,
+        calories: f1.calories * 2,
+        isDemo: true,
+      },
+      {
+        id: `demo-meal-${dateISO}-2`,
+        date: dateISO,
+        mealType: 'mealLunch',
+        nameFa: `${f2.nameFa} + ${f3.nameFa}`,
+        nameEn: `${f2.nameEn} + ${f3.nameEn}`,
+        portion: 1,
+        carbs: Math.round(f2.carbs + f3.carbs * 1.5),
+        protein: Math.round(f2.protein + f3.protein * 1.5),
+        calories: Math.round(f2.calories + f3.calories * 1.5),
+        isDemo: true,
+      }
+    );
+  }
+  return { demoLogs, demoMeals };
+}
+
+/* ============================================================================
+ * 9. MAIN APP COMPONENT
+ * ========================================================================== */
+export default function App() {
+  // Default to Clinical English ('en') as requested, seamlessly toggleable to Persian ('fa')
+  const [lang, setLang] = useState('en');
+  const [activeTab, setActiveTab] = useState('dashboard'); // dashboard | log | meals | charts | studio | profile
+  const [selectedDate, setSelectedDate] = useState(getTodayISO());
+
+  // Firebase Auth & Cloud Sync
+  const [user, setUser] = useState(null);
+  const [syncStatus, setSyncStatus] = useState(db ? 'syncing' : 'offline');
+
+  // App Data
+  const [profile, setProfile] = useState(DEFAULT_PROFILE);
+  const [logs, setLogs] = useState([]);
+  const [meals, setMeals] = useState([]);
+  const [mediaItems, setMediaItems] = useState([]);
+  const [customAnimations, setCustomAnimations] = useState({}); // { [slotId]: { type, content, label } }
+
+  // Modals & Notifications
+  const [showOnboarding, setShowOnboarding] = useState(true);
+  const [showLogModal, setShowLogModal] = useState(false);
+  const [editingLog, setEditingLog] = useState(null);
+  const [confirmDialog, setConfirmDialog] = useState(null);
+  const [toast, setToast] = useState(null);
+  const [lightboxImg, setLightboxImg] = useState(null);
+
+  const t = TRANSLATIONS[lang];
+  const isRTL = lang === 'fa';
+
+  const showToast = useCallback((message, type = 'success') => {
+    setToast({ message, type });
+    setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  /* --- Load Inter & Vazirmatn Fonts --- */
+  useEffect(() => {
+    const link = document.createElement('link');
+    link.href =
+      'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Vazirmatn:wght@300;400;500;600;700;800&display=swap';
+    link.rel = 'stylesheet';
+    document.head.appendChild(link);
+    return () => document.head.removeChild(link);
+  }, []);
+
+  /* --- Firebase Auth --- */
+  useEffect(() => {
+    if (!auth) {
+      setSyncStatus('offline');
+      return;
+    }
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error('Auth error:', err);
+        setSyncStatus('offline');
+      }
+    };
+    initAuth();
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      if (u) setSyncStatus('synced');
+    });
+    return () => unsub();
+  }, []);
+
+  /* --- Firestore Real-Time Listeners --- */
+  useEffect(() => {
+    if (!user || !db) return;
+    setSyncStatus('syncing');
+
+    const profileRef = doc(db, 'artifacts', appId, 'users', user.uid, 'profile', 'main');
+    const animRef = doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'animations');
+    const logsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'logs');
+    const mealsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'meals');
+    const mediaRef = collection(db, 'artifacts', appId, 'users', user.uid, 'media');
+
+    const unsubProfile = onSnapshot(
+      profileRef,
+      (snap) => {
+        if (snap.exists()) {
+          const data = { ...DEFAULT_PROFILE, ...snap.data() };
+          setProfile(data);
+          if (data.onboarded) setShowOnboarding(false);
+        }
+        setSyncStatus('synced');
+      },
+      () => setSyncStatus('offline')
+    );
+
+    const unsubAnims = onSnapshot(
+      animRef,
+      (snap) => {
+        if (snap.exists()) setCustomAnimations(snap.data() || {});
+      },
+      (err) => console.error(err)
+    );
+
+    const unsubLogs = onSnapshot(logsRef, (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      list.sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time));
+      setLogs(list);
+    });
+
+    const unsubMeals = onSnapshot(mealsRef, (snap) => {
+      setMeals(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+    });
+
+    const unsubMedia = onSnapshot(mediaRef, (snap) => {
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      setMediaItems(list);
+    });
+
+    return () => {
+      unsubProfile();
+      unsubAnims();
+      unsubLogs();
+      unsubMeals();
+      unsubMedia();
+    };
+  }, [user]);
+
+  /* --- Persistence Actions --- */
+  const saveProfileData = async (newProfile, silent = false) => {
+    const updated = { ...newProfile, onboarded: true };
+    setProfile(updated);
+    setShowOnboarding(false);
+    if (user && db) {
+      try {
+        await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'profile', 'main'), updated);
+      } catch (err) {
+        console.error(err);
+      }
+    }
+    if (!silent) showToast(t.profileSaved);
+  };
+
+  const saveCustomAnimation = async (slotId, animObj) => {
+    const updated = { ...customAnimations };
+    if (animObj === null) {
+      delete updated[slotId];
+    } else {
+      updated[slotId] = animObj;
+    }
+    setCustomAnimations(updated);
+    if (user && db) {
+      try {
+        await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'settings', 'animations'), updated);
+      } catch (err) {
+        console.error(err);
+      }
+    }
+  };
+
+  const saveLogEntry = async (entry) => {
+    const id = entry.id || `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const fullEntry = { ...entry, id, createdAt: entry.createdAt || Date.now() };
+    if (user && db) {
+      await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'logs', id), fullEntry);
+    } else {
+      setLogs((prev) =>
+        [fullEntry, ...prev.filter((x) => x.id !== id)].sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time))
+      );
+    }
+    setShowLogModal(false);
+    setEditingLog(null);
+  };
+
+  const deleteLogEntry = async (id) => {
+    if (user && db) {
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'logs', id));
+    } else {
+      setLogs((prev) => prev.filter((x) => x.id !== id));
+    }
+  };
+
+  const saveMealEntry = async (meal) => {
+    const id = meal.id || `meal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const fullMeal = { ...meal, id, createdAt: Date.now() };
+    if (user && db) {
+      await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'meals', id), fullMeal);
+    } else {
+      setMeals((prev) => [fullMeal, ...prev]);
+    }
+  };
+
+  const deleteMealEntry = async (id) => {
+    if (user && db) {
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'meals', id));
+    } else {
+      setMeals((prev) => prev.filter((x) => x.id !== id));
+    }
+  };
+
+  const saveMediaEntry = async (item) => {
+    const id = item.id || `media-${Date.now()}`;
+    const fullItem = { ...item, id, createdAt: Date.now() };
+    if (user && db) {
+      await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'media', id), fullItem);
+    } else {
+      setMediaItems((prev) => [fullItem, ...prev]);
+    }
+  };
+
+  const deleteMediaEntry = async (id) => {
+    if (user && db) {
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'media', id));
+    } else {
+      setMediaItems((prev) => prev.filter((x) => x.id !== id));
+    }
+  };
+
+  const handleLoadDemo = async () => {
+    const { demoLogs, demoMeals } = generate30DaysDemoData();
+    if (user && db) {
+      const batch = writeBatch(db);
+      demoLogs.forEach((l) => batch.set(doc(db, 'artifacts', appId, 'users', user.uid, 'logs', l.id), l));
+      demoMeals.forEach((m) => batch.set(doc(db, 'artifacts', appId, 'users', user.uid, 'meals', m.id), m));
+      await batch.commit();
+    } else {
+      setLogs((prev) => [...demoLogs, ...prev.filter((x) => !x.isDemo)]);
+      setMeals((prev) => [...demoMeals, ...prev.filter((x) => !x.isDemo)]);
+    }
+    showToast(t.demoLoaded);
+  };
+
+  const handleClearDemo = async () => {
+    const demoLogIds = logs.filter((l) => l.isDemo).map((l) => l.id);
+    const demoMealIds = meals.filter((m) => m.isDemo).map((m) => m.id);
+    if (user && db) {
+      const batch = writeBatch(db);
+      demoLogIds.forEach((id) => batch.delete(doc(db, 'artifacts', appId, 'users', user.uid, 'logs', id)));
+      demoMealIds.forEach((id) => batch.delete(doc(db, 'artifacts', appId, 'users', user.uid, 'meals', id)));
+      await batch.commit();
+    } else {
+      setLogs((prev) => prev.filter((x) => !x.isDemo));
+      setMeals((prev) => prev.filter((x) => !x.isDemo));
+    }
+    showToast(t.demoCleared);
+  };
+
+  /* --- Derived Daily Clinical Metrics --- */
+  const dayLogs = useMemo(
+    () => logs.filter((l) => l.date === selectedDate).sort((a, b) => a.time.localeCompare(b.time)),
+    [logs, selectedDate]
+  );
+  const dayMeals = useMemo(() => meals.filter((m) => m.date === selectedDate), [meals, selectedDate]);
+
+  const dayStats = useMemo(() => {
+    const values = dayLogs.map((l) => Number(l.glucose));
+    const avgGlucose = values.length > 0 ? Math.round(values.reduce((a, b) => a + b, 0) / values.length) : null;
+    const latestGlucose = values.length > 0 ? values[values.length - 1] : null;
+    const bolusInsulin = dayLogs
+      .filter((l) => l.insulinCategory === 'insShort')
+      .reduce((s, l) => s + (Number(l.insulinUnits) || 0), 0);
+    const basalInsulin = dayLogs
+      .filter((l) => l.insulinCategory === 'insLong')
+      .reduce((s, l) => s + (Number(l.insulinUnits) || 0), 0);
+    const totalInsulin = dayLogs.reduce((s, l) => s + (Number(l.insulinUnits) || 0), 0);
+    const totalCarbs = Math.round(dayMeals.reduce((s, m) => s + (Number(m.carbs) || 0), 0));
+    const totalProtein = Math.round(dayMeals.reduce((s, m) => s + (Number(m.protein) || 0), 0));
+    const totalCalories = Math.round(dayMeals.reduce((s, m) => s + (Number(m.calories) || 0), 0));
+
+    // Glycemic Stability Score (0-100)
+    let stabilityScore = 88;
+    if (values.length > 0) {
+      const inRange = values.filter((v) => v >= profile.targetMin && v <= profile.targetMax).length;
+      const tirRatio = inRange / values.length;
+      stabilityScore = Math.round(Math.min(100, Math.max(40, tirRatio * 100)));
+    }
+
+    return {
+      avgGlucose,
+      latestGlucose,
+      bolusInsulin,
+      basalInsulin,
+      totalInsulin,
+      totalCarbs,
+      totalProtein,
+      totalCalories,
+      stabilityScore,
+    };
+  }, [dayLogs, dayMeals, profile.targetMin, profile.targetMax]);
+
+  const dualDate = formatDualDate(selectedDate, lang);
+
+  const navItems = [
+    { id: 'dashboard', label: t.navDashboard, icon: Activity },
+    { id: 'log', label: t.navLog, icon: Droplets },
+    { id: 'meals', label: t.navMeals, icon: Utensils },
+    { id: 'charts', label: t.navCharts, icon: BarChart3 },
+    { id: 'studio', label: t.navStudio, icon: Wand2 },
+    { id: 'profile', label: t.navProfile, icon: User },
+  ];
+
+  return (
+    <div
+      dir={isRTL ? 'rtl' : 'ltr'}
+      style={{
+        fontFamily: isRTL ? "'Vazirmatn', sans-serif" : "'Inter', sans-serif",
+        background: 'linear-gradient(180deg, #FBF8EA 0%, #EEF6FB 45%, #F4F7FC 100%)',
+      }}
+      className="min-h-screen text-[#1E293B] flex flex-col lg:flex-row selection:bg-[#3B82F6]/20"
+    >
+      {/* Rich CSS Keyframe Library for Samsung Health + Onboarding Animations */}
+      <style>{`
+        @keyframes gpFloatSlow { 0%, 100% { transform: translateY(0px); } 50% { transform: translateY(-7px); } }
+        @keyframes gpFloatMed { 0%, 100% { transform: translateY(0px) rotate(0deg); } 50% { transform: translateY(-9px) rotate(2deg); } }
+        @keyframes gpFloatFast { 0%, 100% { transform: translateY(0px); } 50% { transform: translateY(-11px); } }
+        @keyframes gpFloatGentle { 0%, 100% { transform: translateY(0px); } 50% { transform: translateY(-4px); } }
+        @keyframes gpPulseSoft { 0%, 100% { transform: scale(1); opacity: 0.92; } 50% { transform: scale(1.06); opacity: 1; } }
+        @keyframes gpFlameSway { 0%, 100% { transform: scale(1) rotate(-2deg); } 50% { transform: scale(1.05) rotate(2.5deg); } }
+        @keyframes gpSpinGentle { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+        @keyframes gpBlink { 0%, 92%, 100% { transform: scaleY(1); } 96% { transform: scaleY(0.1); } }
+        @keyframes gpThinkHand { 0%, 100% { transform: translateY(0px); } 50% { transform: translateY(-2.5px); } }
+        @keyframes gpWeightStep { 0%, 100% { transform: translateY(0px); } 50% { transform: translateY(3px); } }
+        @keyframes gpSlideIn { from { opacity: 0; transform: translateY(14px) scale(0.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
+
+        .gp-float-slow { animation: gpFloatSlow 4.2s ease-in-out infinite; }
+        .gp-float-med { animation: gpFloatMed 3.4s ease-in-out infinite; }
+        .gp-float-fast { animation: gpFloatFast 2.6s ease-in-out infinite; }
+        .gp-float-gentle { animation: gpFloatGentle 3.6s ease-in-out infinite; }
+        .gp-pulse-soft { animation: gpPulseSoft 2.8s ease-in-out infinite; }
+        .gp-flame-sway { transform-origin: 60px 85px; animation: gpFlameSway 3.1s ease-in-out infinite; }
+        .gp-spin-gentle { animation: gpSpinGentle 22s linear infinite; }
+        .gp-blink { animation: gpBlink 4.5s ease-in-out infinite; }
+        .gp-think-hand { animation: gpThinkHand 2.4s ease-in-out infinite; }
+        .gp-weight-step { animation: gpWeightStep 2.8s ease-in-out infinite; }
+        .gp-slide-in { animation: gpSlideIn 0.35s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 999px; }
+        ::-webkit-scrollbar-thumb:hover { background: #94A3B8; }
+      `}</style>
+
+      {/* ==================== DESKTOP SIDEBAR (CLEAN LIGHT GLASS) ==================== */}
+      <aside className="hidden lg:flex lg:flex-col w-68 bg-white/80 backdrop-blur-xl border-e border-slate-200/80 p-5 sticky top-0 h-screen shrink-0 shadow-sm">
+        <div className="flex items-center gap-3 mb-7">
+          <GlucoPulseLogo size={40} />
+          <div>
+            <h1 className="text-lg font-extrabold tracking-tight text-[#1E293B]">{t.appName}</h1>
+            <p className="text-[11px] font-medium text-slate-500">{t.appTagline}</p>
+          </div>
+        </div>
+
+        <nav className="flex-1 space-y-1.5">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setActiveTab(item.id)}
+                className={`w-full flex items-center gap-3 px-4 py-3 rounded-2xl text-sm font-semibold transition-all ${
+                  active
+                    ? 'bg-[#3A4E6C] text-white shadow-md shadow-[#3A4E6C]/20'
+                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/80'
+                }`}
+              >
+                <Icon className="w-5 h-5 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="pt-4 border-t border-slate-200/80 space-y-3">
+          <button
+            onClick={() => {
+              setEditingLog(null);
+              setShowLogModal(true);
+            }}
+            className="w-full py-3 px-4 rounded-full bg-gradient-to-r from-[#F4845F] to-[#E66345] hover:opacity-95 text-white font-bold text-sm flex items-center justify-center gap-2 transition shadow-lg shadow-[#F4845F]/30"
+          >
+            <Plus className="w-4 h-4 stroke-[2.5]" />
+            <span>{t.quickAdd}</span>
+          </button>
+
+          <button
+            onClick={() => setShowOnboarding(true)}
+            className="w-full py-2.5 px-3 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-700 text-xs font-semibold flex items-center justify-center gap-2 transition"
+          >
+            <Play className="w-3.5 h-3.5 text-[#3B82F6]" />
+            <span>{t.obReplay}</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* ==================== MAIN CONTENT AREA ==================== */}
+      <div className="flex-1 flex flex-col min-w-0 pb-28 lg:pb-10">
+        {/* TOP HEADER BAR (SAMSUNG HEALTH INSPIRED FLOATING PILL CONTROLS) */}
+        <header className="sticky top-0 z-30 bg-[#FBF8EA]/80 backdrop-blur-lg border-b border-slate-200/60 px-4 py-3">
+          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
+            {/* Mobile Brand + Active Gender Mini-Avatar */}
+            <div className="flex items-center gap-2.5 lg:hidden">
+              <GlucoPulseLogo size={34} />
+              <div>
+                <h1 className="text-base font-extrabold text-slate-900 leading-tight">{t.appName}</h1>
+                <span className="text-[10px] font-semibold text-emerald-600 flex items-center gap-1">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                  {syncStatus === 'synced' ? t.synced : syncStatus === 'syncing' ? t.syncing : t.offline}
+                </span>
+              </div>
+            </div>
+
+            {/* Dual Date Selector Pill */}
+            <div className="flex items-center gap-1.5 bg-white/90 border border-slate-200/90 rounded-full px-2 py-1 shadow-sm">
+              <button
+                onClick={() => setSelectedDate(shiftDateISO(selectedDate, -1))}
+                className="p-1.5 rounded-full hover:bg-slate-100 text-slate-500 hover:text-slate-800 transition"
+              >
+                {isRTL ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+              </button>
+              <div className="flex flex-col items-center px-2 min-w-[138px]">
+                <span className="text-xs font-bold text-slate-800">
+                  {lang === 'en' ? dualDate.gregorian : dualDate.shamsi}
+                </span>
+                <span className="text-[10px] font-medium text-slate-500">
+                  {lang === 'en' ? dualDate.shamsi : dualDate.gregorian}
+                </span>
+              </div>
+              <button
+                onClick={() => setSelectedDate(shiftDateISO(selectedDate, 1))}
+                className="p-1.5 rounded-full hover:bg-slate-100 text-slate-500 hover:text-slate-800 transition"
+              >
+                {isRTL ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+              </button>
+              {selectedDate !== getTodayISO() && (
+                <button
+                  onClick={() => setSelectedDate(getTodayISO())}
+                  className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-blue-50 text-blue-600 hover:bg-blue-100 transition"
+                >
+                  {t.today}
+                </button>
+              )}
+            </div>
+
+            {/* Top-Right Samsung-Style Floating Capsule */}
+            <div className="flex items-center gap-2 bg-white/90 border border-slate-200/90 rounded-full p-1 shadow-sm">
+              <button
+                onClick={() => setLang((l) => (l === 'en' ? 'fa' : 'en'))}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-slate-100 hover:bg-slate-200/80 text-xs font-bold text-slate-700 transition"
+              >
+                <Globe className="w-3.5 h-3.5 text-[#3B82F6]" />
+                <span dir="ltr">{lang === 'en' ? 'فارسی' : 'EN'}</span>
+              </button>
+
+              <button
+                onClick={() => setShowOnboarding(true)}
+                title={t.obReplay}
+                className="w-8 h-8 rounded-full bg-emerald-100 hover:bg-emerald-200 flex items-center justify-center overflow-hidden border border-emerald-200 transition"
+              >
+                <CharacterAvatarSVG gender={profile.gender} size={30} animated={false} />
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* PAGE ROUTES */}
+        <main className="flex-1 max-w-5xl w-full mx-auto px-4 py-5 space-y-5">
+          {activeTab === 'dashboard' && (
+            <DashboardView
+              t={t}
+              lang={lang}
+              profile={profile}
+              dayStats={dayStats}
+              dayLogs={dayLogs}
+              dayMeals={dayMeals}
+              customAnimations={customAnimations}
+              onQuickAdd={() => {
+                setEditingLog(null);
+                setShowLogModal(true);
+              }}
+              onNavigate={setActiveTab}
+              onReplayOnboarding={() => setShowOnboarding(true)}
+              onLoadDemo={handleLoadDemo}
+              onClearDemo={handleClearDemo}
+              hasDemo={logs.some((l) => l.isDemo)}
+            />
+          )}
+
+          {activeTab === 'log' && (
+            <LogView
+              t={t}
+              lang={lang}
+              profile={profile}
+              dayLogs={dayLogs}
+              selectedDate={selectedDate}
+              onAdd={() => {
+                setEditingLog(null);
+                setShowLogModal(true);
+              }}
+              onEdit={(log) => {
+                setEditingLog(log);
+                setShowLogModal(true);
+              }}
+              onDelete={(id) =>
+                setConfirmDialog({
+                  title: t.confirmDeleteTitle,
+                  message: t.confirmDeleteMsg,
+                  onConfirm: () => {
+                    deleteLogEntry(id);
+                    setConfirmDialog(null);
+                  },
+                })
+              }
+              onPreviewImage={setLightboxImg}
+            />
+          )}
+
+          {activeTab === 'meals' && (
+            <MealsAndAIView
+              t={t}
+              lang={lang}
+              selectedDate={selectedDate}
+              dayMeals={dayMeals}
+              dayStats={dayStats}
+              onAddMeal={saveMealEntry}
+              onDeleteMeal={deleteMealEntry}
+              showToast={showToast}
+            />
+          )}
+
+          {activeTab === 'charts' && (
+            <ChartsView
+              t={t}
+              lang={lang}
+              profile={profile}
+              logs={logs}
+              meals={meals}
+              selectedDate={selectedDate}
+            />
+          )}
+
+          {activeTab === 'studio' && (
+            <AnimationStudioAndMediaView
+              t={t}
+              lang={lang}
+              profile={profile}
+              customAnimations={customAnimations}
+              onSaveAnimation={saveCustomAnimation}
+              mediaItems={mediaItems}
+              onSaveMedia={saveMediaEntry}
+              onDeleteMedia={deleteMediaEntry}
+              onPreviewImage={setLightboxImg}
+              showToast={showToast}
+            />
+          )}
+
+          {activeTab === 'profile' && (
+            <ProfileView
+              t={t}
+              lang={lang}
+              profile={profile}
+              logs={logs}
+              meals={meals}
+              onSaveProfile={saveProfileData}
+              onReplayOnboarding={() => setShowOnboarding(true)}
+              onImportData={async (data) => {
+                if (data.profile) await saveProfileData(data.profile, true);
+                if (Array.isArray(data.logs)) for (const l of data.logs) await saveLogEntry(l);
+                if (Array.isArray(data.meals)) for (const m of data.meals) await saveMealEntry(m);
+                showToast(lang === 'fa' ? 'داده‌ها بازیابی شدند!' : 'Clinical data restored!');
+              }}
+              onLoadDemo={handleLoadDemo}
+              onClearDemo={handleClearDemo}
+              hasDemo={logs.some((l) => l.isDemo)}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* ==================== SAMSUNG HEALTH FLOATING GLASS BOTTOM NAV (MOBILE) ==================== */}
+      <div className="lg:hidden fixed bottom-4 inset-x-0 z-40 px-4 pointer-events-none">
+        <div className="max-w-md mx-auto flex items-center justify-center gap-2.5">
+          <nav className="pointer-events-auto flex-1 flex items-center justify-around bg-white/80 backdrop-blur-xl border border-white/90 shadow-xl shadow-slate-900/10 rounded-full px-2 py-1.5">
+            {navItems.slice(0, 5).map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => setActiveTab(item.id)}
+                  className={`flex flex-col items-center gap-0.5 py-1.5 px-2.5 rounded-full transition-all ${
+                    active ? 'bg-slate-900/8 text-slate-900 font-bold' : 'text-slate-500'
+                  }`}
+                >
+                  <Icon className={`w-4 h-4 ${active ? 'text-[#3A4E6C] scale-110' : ''}`} />
+                  <span className="text-[9.5px] leading-none">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Separate Circular Floating Action Button (like Samsung Health) */}
+          <button
+            onClick={() => {
+              setEditingLog(null);
+              setShowLogModal(true);
+            }}
+            aria-label={t.quickAdd}
+            className="pointer-events-auto w-13 h-13 p-3.5 rounded-full bg-white/90 backdrop-blur-xl border border-white shadow-xl shadow-slate-900/12 text-[#3A4E6C] hover:bg-[#3A4E6C] hover:text-white active:scale-95 transition flex items-center justify-center shrink-0"
+          >
+            <Plus className="w-6 h-6 stroke-[2.5]" />
+          </button>
+        </div>
+      </div>
+
+      {/* ==================== FULL-SCREEN ANIMATED ONBOARDING WIZARD ==================== */}
+      {showOnboarding && (
+        <OnboardingWizard
+          t={t}
+          lang={lang}
+          setLang={setLang}
+          initialProfile={profile}
+          customAnimations={customAnimations}
+          onComplete={(finalProfile) => saveProfileData(finalProfile, false)}
+          onSkip={() => setShowOnboarding(false)}
+        />
+      )}
+
+      {/* ==================== MODALS & TOASTS ==================== */}
+      {showLogModal && (
+        <LogFormModal
+          t={t}
+          lang={lang}
+          selectedDate={selectedDate}
+          initialData={editingLog}
+          onClose={() => {
+            setShowLogModal(false);
+            setEditingLog(null);
+          }}
+          onSave={saveLogEntry}
+          showToast={showToast}
+        />
+      )}
+
+      {confirmDialog && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl space-y-4">
+            <h3 className="text-base font-extrabold text-slate-900">{confirmDialog.title}</h3>
+            <p className="text-sm text-slate-600">{confirmDialog.message}</p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                onClick={() => setConfirmDialog(null)}
+                className="px-4 py-2 rounded-full bg-slate-100 text-slate-700 text-xs font-bold hover:bg-slate-200"
+              >
+                {t.cancel}
+              </button>
+              <button
+                onClick={confirmDialog.onConfirm}
+                className="px-4 py-2 rounded-full bg-rose-600 text-white text-xs font-bold hover:bg-rose-700"
+              >
+                {t.delete}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {lightboxImg && (
+        <div
+          onClick={() => setLightboxImg(null)}
+          className="fixed inset-0 z-50 bg-slate-950/85 flex items-center justify-center p-4 cursor-pointer"
+        >
+          <img src={lightboxImg} alt="Preview" className="max-h-[85vh] max-w-full rounded-2xl shadow-2xl" />
+        </div>
+      )}
+
+      {toast && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-full bg-[#3A4E6C] text-white font-bold text-xs shadow-xl flex items-center gap-2">
+          <Check className="w-4 h-4 text-emerald-400 stroke-[2.5]" />
+          <span>{toast.message}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 10. SEQUENTIAL 7-STEP ANIMATED ONBOARDING WIZARD (MATCHES 42303.png)
+ * ========================================================================== */
+function OnboardingWizard({ t, lang, setLang, initialProfile, customAnimations, onComplete, onSkip }) {
+  const [step, setStep] = useState(0); // 0:Welcome, 1:Age, 2:Gender, 3:Height, 4:Weight, 5:Activity, 6:Unit+Congrats
+  const [draft, setDraft] = useState({
+    ...DEFAULT_PROFILE,
+    ...initialProfile,
+  });
+
+  const isRTL = lang === 'fa';
+  const totalSteps = 7;
+
+  const nextStep = () => setStep((s) => Math.min(totalSteps - 1, s + 1));
+  const prevStep = () => setStep((s) => Math.max(0, s - 1));
+
+  return (
+    <div
+      dir={isRTL ? 'rtl' : 'ltr'}
+      className="fixed inset-0 z-50 bg-[#F2F4F8]/95 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto"
+    >
+      <div className="bg-[#FAF9F6] border border-white rounded-[32px] max-w-md w-full p-6 sm:p-7 shadow-2xl shadow-slate-900/10 flex flex-col justify-between min-h-[560px] relative overflow-hidden">
+        {/* Top Bar: Back, Progress Dots, Skip + Lang */}
+        <div className="flex items-center justify-between mb-4">
+          <div className="w-16">
+            {step > 0 ? (
+              <button
+                onClick={prevStep}
+                className="text-xs font-bold text-slate-500 hover:text-slate-800 flex items-center gap-1"
+              >
+                {isRTL ? <ArrowRight className="w-3.5 h-3.5" /> : <ArrowLeft className="w-3.5 h-3.5" />}
+                <span>{t.obBack}</span>
+              </button>
+            ) : (
+              <button
+                onClick={() => setLang((l) => (l === 'en' ? 'fa' : 'en'))}
+                className="px-2.5 py-1 rounded-full bg-slate-200/70 text-[11px] font-bold text-slate-700"
+              >
+                {lang === 'en' ? 'فارسی' : 'EN'}
+              </button>
+            )}
+          </div>
+
+          {/* Step Dots */}
+          <div className="flex items-center gap-1.5">
+            {Array.from({ length: totalSteps }).map((_, idx) => (
+              <button
+                key={idx}
+                onClick={() => setStep(idx)}
+                className={`h-2 rounded-full transition-all duration-300 ${
+                  idx === step ? 'w-5 bg-[#3A4E6C]' : idx < step ? 'w-2 bg-[#3A4E6C]/50' : 'w-2 bg-slate-300'
+                }`}
+                aria-label={`Step ${idx + 1}`}
+              />
+            ))}
+          </div>
+
+          <div className="w-16 text-end">
+            {step < totalSteps - 1 && (
+              <button onClick={onSkip} className="text-xs font-bold text-[#3A4E6C] hover:underline">
+                {t.obSkip}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* STEP CONTENT (ANIMATED TRANSITION) */}
+        <div key={step} className="flex-1 flex flex-col items-center justify-center text-center gp-slide-in py-2">
+          {/* STEP 0: WELCOME */}
+          {step === 0 && (
+            <div className="space-y-4 w-full">
+              <div className="flex justify-center">
+                <GlucoPulseLogo size={54} />
+              </div>
+              <div>
+                <h2 className="text-2xl font-extrabold text-slate-900">{t.obWelcomeTitle}</h2>
+                <p className="text-sm text-slate-500 mt-1.5 max-w-xs mx-auto leading-relaxed">{t.obWelcomeSub}</p>
+              </div>
+              <AnimationSlot
+                slotId="onboarding_welcome"
+                customAnimations={customAnimations}
+                fallback={<OnboardingWelcomeArt />}
+                className="my-2"
+              />
+            </div>
+          )}
+
+          {/* STEP 1: AGE — ALL THREE CHARACTERS THINKING TOGETHER */}
+          {step === 1 && (
+            <div className="space-y-4 w-full">
+              <div>
+                <h2 className="text-2xl font-extrabold text-slate-900">{t.obAgeTitle}</h2>
+                <p className="text-xs text-slate-500 mt-1">{t.obAgeSub}</p>
+              </div>
+              <AnimationSlot
+                slotId="onboarding_age"
+                customAnimations={customAnimations}
+                fallback={<OnboardingAgeAllThreeThinking />}
+                className="my-2"
+              />
+              <div className="flex items-center bg-white border border-slate-200 rounded-2xl px-4 py-3 shadow-sm max-w-xs mx-auto focus-within:border-[#3B82F6] focus-within:ring-2 focus-within:ring-blue-100">
+                <Calendar className="w-5 h-5 text-slate-400 shrink-0" />
+                <input
+                  type="number"
+                  min="1"
+                  max="120"
+                  dir="ltr"
+                  value={draft.age}
+                  onChange={(e) => setDraft({ ...draft, age: e.target.value })}
+                  placeholder={t.obAgePlaceholder}
+                  className="flex-1 bg-transparent text-center text-lg font-extrabold text-slate-900 focus:outline-none px-2"
+                />
+                <span className="text-xs font-bold text-slate-500">{t.obYears}</span>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 2: GENDER SELECTION — DYNAMIC REACTIVE AVATARS */}
+          {step === 2 && (
+            <div className="space-y-5 w-full">
+              <div>
+                <h2 className="text-2xl font-extrabold text-slate-900">{t.obGenderTitle}</h2>
+                <p className="text-xs text-slate-500 mt-1">{t.obGenderSub}</p>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5 w-full">
+                {[
+                  { id: 'male', label: t.male, slot: 'onboarding_gender_male' },
+                  { id: 'female', label: t.female, slot: 'onboarding_gender_female' },
+                  { id: 'other', label: t.other, slot: 'onboarding_gender_other' },
+                ].map((g) => {
+                  const selected = draft.gender === g.id;
+                  return (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => setDraft({ ...draft, gender: g.id })}
+                      className={`flex flex-col items-center p-2.5 rounded-2xl border-2 transition-all duration-300 ${
+                        selected
+                          ? 'bg-white border-[#3B82F6] shadow-lg shadow-blue-500/15 scale-[1.03]'
+                          : 'bg-white/70 border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      <AnimationSlot
+                        slotId={g.slot}
+                        customAnimations={customAnimations}
+                        fallback={<CharacterAvatarSVG gender={g.id} size={86} animated={selected} />}
+                        className="h-24"
+                      />
+                      <span className="text-xs font-extrabold text-slate-800 mt-1">{g.label}</span>
+                      <div
+                        className={`mt-2 w-5 h-5 rounded-full flex items-center justify-center border transition ${
+                          selected ? 'bg-[#3B82F6] border-[#3B82F6] text-white' : 'border-slate-300 bg-white'
+                        }`}
+                      >
+                        {selected && <Check className="w-3 h-3 stroke-[3]" />}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* STEP 3: HEIGHT — SELECTED GENDER CHARACTER NEXT TO STADIOMETER */}
+          {step === 3 && (
+            <div className="space-y-3 w-full">
+              <div>
+                <h2 className="text-2xl font-extrabold text-slate-900">{t.obHeightTitle}</h2>
+                <p className="text-xs text-slate-500 mt-1">{t.obHeightSub}</p>
+              </div>
+              <AnimationSlot
+                slotId="onboarding_height"
+                customAnimations={customAnimations}
+                fallback={<OnboardingHeightArt gender={draft.gender} height={draft.height} />}
+              />
+              <div className="max-w-xs mx-auto space-y-2">
+                <div className="flex items-center justify-between bg-white border border-slate-200 rounded-2xl px-4 py-2.5 shadow-sm">
+                  <input
+                    type="number"
+                    min="100"
+                    max="230"
+                    dir="ltr"
+                    value={draft.height}
+                    onChange={(e) => setDraft({ ...draft, height: e.target.value })}
+                    className="w-24 text-lg font-extrabold text-slate-900 bg-transparent focus:outline-none"
+                  />
+                  <span className="text-xs font-bold text-slate-500">cm</span>
+                </div>
+                <input
+                  type="range"
+                  min="120"
+                  max="210"
+                  value={draft.height || 175}
+                  onChange={(e) => setDraft({ ...draft, height: Number(e.target.value) })}
+                  className="w-full accent-[#3A4E6C]"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* STEP 4: WEIGHT — LIVE SCALE WITH GENDER-THEMED ANIMATION */}
+          {step === 4 && (
+            <div className="space-y-3 w-full">
+              <div>
+                <h2 className="text-2xl font-extrabold text-slate-900">{t.obWeightTitle}</h2>
+                <p className="text-xs text-slate-500 mt-1">{t.obWeightSub}</p>
+              </div>
+              <AnimationSlot
+                slotId="onboarding_weight"
+                customAnimations={customAnimations}
+                fallback={<OnboardingWeightArt gender={draft.gender} weight={draft.weight} />}
+              />
+              <div className="max-w-xs mx-auto space-y-2">
+                <div className="flex items-center justify-between bg-white border border-slate-200 rounded-2xl px-4 py-2.5 shadow-sm">
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="25"
+                    max="250"
+                    dir="ltr"
+                    value={draft.weight}
+                    onChange={(e) => setDraft({ ...draft, weight: e.target.value })}
+                    className="w-24 text-lg font-extrabold text-slate-900 bg-transparent focus:outline-none"
+                  />
+                  <span className="text-xs font-bold text-slate-500">kg</span>
+                </div>
+                <input
+                  type="range"
+                  min="35"
+                  max="160"
+                  step="0.5"
+                  value={draft.weight || 76}
+                  onChange={(e) => setDraft({ ...draft, weight: Number(e.target.value) })}
+                  className="w-full accent-[#3A4E6C]"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* STEP 5: PHYSICAL ACTIVITY LEVEL — GENDER-ADAPTIVE SPEED */}
+          {step === 5 && (
+            <div className="space-y-4 w-full">
+              <div>
+                <h2 className="text-2xl font-extrabold text-slate-900">{t.obActivityTitle}</h2>
+                <p className="text-xs text-slate-500 mt-1">{t.obActivitySub}</p>
+              </div>
+              <AnimationSlot
+                slotId="onboarding_activity"
+                customAnimations={customAnimations}
+                fallback={<OnboardingActivityArt gender={draft.gender} activityLevel={draft.activityLevel} />}
+              />
+              <div className="grid grid-cols-2 gap-2 text-start">
+                {[
+                  { id: 'sedentary', label: t.actSedentary },
+                  { id: 'light', label: t.actLight },
+                  { id: 'moderate', label: t.actModerate },
+                  { id: 'active', label: t.actActive },
+                ].map((act) => (
+                  <button
+                    key={act.id}
+                    type="button"
+                    onClick={() => setDraft({ ...draft, activityLevel: act.id })}
+                    className={`p-3 rounded-2xl border-2 text-xs font-bold transition ${
+                      draft.activityLevel === act.id
+                        ? 'bg-white border-[#3B82F6] text-[#1E3A8A] shadow-md'
+                        : 'bg-white/60 border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {act.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* STEP 6: BLOOD SUGAR UNIT + CONGRATULATIONS */}
+          {step === 6 && (
+            <div className="space-y-4 w-full">
+              <div>
+                <h2 className="text-2xl font-extrabold text-slate-900">{t.obUnitTitle}</h2>
+                <p className="text-xs text-slate-500 mt-1">{t.obUnitSub}</p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 w-full">
+                {[
+                  { id: 'mmol/L', title: 'mmol/L', sub: '(Millimoles per liter)' },
+                  { id: 'mg/dL', title: 'mg/dL', sub: '(Milligrams per deciliter)' },
+                ].map((u) => {
+                  const active = draft.unit === u.id;
+                  return (
+                    <button
+                      key={u.id}
+                      type="button"
+                      onClick={() => setDraft({ ...draft, unit: u.id })}
+                      className={`relative p-4 rounded-2xl border-2 flex flex-col items-center gap-1 transition-all ${
+                        active
+                          ? 'bg-white border-[#3B82F6] shadow-lg shadow-blue-500/15'
+                          : 'bg-white/70 border-slate-200'
+                      }`}
+                    >
+                      {active && (
+                        <span className="absolute -top-2.5 -end-2 w-6 h-6 rounded-full bg-[#3B82F6] text-white flex items-center justify-center shadow">
+                          <Check className="w-3.5 h-3.5 stroke-[3]" />
+                        </span>
+                      )}
+                      <Droplets className={`w-6 h-6 mb-1 ${active ? 'text-[#3B82F6] fill-[#3B82F6]' : 'text-slate-400'}`} />
+                      <span dir="ltr" className="text-base font-extrabold text-slate-900">
+                        {u.title}
+                      </span>
+                      <span className="text-[10px] text-slate-500">{u.sub}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <OnboardingConfettiArt />
+
+              <div>
+                <h3 className="text-xl font-extrabold text-slate-900">{t.obCongratsTitle}</h3>
+                <p className="text-xs text-slate-500 mt-1">{t.obCongratsSub} 💙</p>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Bottom Primary Pill CTA Button (Matches 42303.png #3A4E6C) */}
+        <div className="pt-4">
+          {step < totalSteps - 1 ? (
+            <button
+              onClick={nextStep}
+              className="w-full py-3.5 rounded-full bg-[#3A4E6C] hover:bg-[#2E3F59] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-[#3A4E6C]/25 active:scale-[0.98] transition"
+            >
+              <span>{step === 0 ? t.obGetStarted : t.obNext}</span>
+              {isRTL ? <ArrowLeft className="w-4 h-4" /> : <ArrowRight className="w-4 h-4" />}
+            </button>
+          ) : (
+            <button
+              onClick={() => onComplete(draft)}
+              className="w-full py-3.5 rounded-full bg-[#3A4E6C] hover:bg-[#2E3F59] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-lg shadow-[#3A4E6C]/25 active:scale-[0.98] transition"
+            >
+              <span>{t.obStartApp}</span>
+              {isRTL ? <ArrowLeft className="w-4 h-4" /> : <ArrowRight className="w-4 h-4" />}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 11. SAMSUNG HEALTH INSPIRED DASHBOARD VIEW
+ * ========================================================================== */
+function DashboardView({
+  t,
+  lang,
+  profile,
+  dayStats,
+  dayLogs,
+  dayMeals,
+  customAnimations,
+  onQuickAdd,
+  onNavigate,
+  onReplayOnboarding,
+  onLoadDemo,
+  onClearDemo,
+  hasDemo,
+}) {
+  const unit = profile.unit || 'mg/dL';
+
+  return (
+    <div className="space-y-4">
+      {/* Compact Clinical Greeting & Demo Banner */}
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-white/85 backdrop-blur-md border border-white rounded-3xl px-5 py-4 shadow-sm">
+        <div className="flex items-center gap-3">
+          <div
+            onClick={onReplayOnboarding}
+            className="w-12 h-12 rounded-2xl bg-slate-100 border border-slate-200 flex items-center justify-center overflow-hidden cursor-pointer hover:scale-105 transition"
+          >
+            <CharacterAvatarSVG gender={profile.gender} size={46} animated={false} />
+          </div>
+          <div>
+            <h2 className="text-base font-extrabold text-slate-900">
+              {profile.fullName
+                ? lang === 'fa'
+                  ? `سلام ${profile.fullName}`
+                  : `Welcome back, ${profile.fullName}`
+                : t.appName}
+            </h2>
+            <p className="text-xs text-slate-500">
+              {t.targetRange}:{' '}
+              <span dir="ltr" className="font-bold text-emerald-600">
+                {formatGlucose(profile.targetMin, unit)}–{formatGlucose(profile.targetMax, unit)} {unit}
+              </span>
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {!hasDemo ? (
+            <button
+              onClick={onLoadDemo}
+              className="px-3.5 py-2 rounded-full bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 flex items-center gap-1.5 transition"
+            >
+              <Database className="w-3.5 h-3.5 text-[#3B82F6]" />
+              <span>{t.loadDemo}</span>
+            </button>
+          ) : (
+            <button
+              onClick={onClearDemo}
+              className="px-3.5 py-2 rounded-full bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-600 flex items-center gap-1.5 transition"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{t.clearDemo}</span>
+            </button>
+          )}
+          <button
+            onClick={onQuickAdd}
+            className="px-4 py-2 rounded-full bg-[#3A4E6C] hover:bg-[#2C3E57] text-white text-xs font-bold flex items-center gap-1.5 shadow-md transition"
+          >
+            <Plus className="w-4 h-4 stroke-[2.5]" />
+            <span>{t.quickAdd}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* SAMSUNG HEALTH VIBRANT GRADIENT FEATURE CARDS */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {/* 1. BLOOD GLUCOSE CARD (Warm Coral-Orange Gradient matching 42301.jpg) */}
+        <div
+          onClick={() => onNavigate('log')}
+          className="relative overflow-hidden rounded-[28px] p-5 text-white cursor-pointer shadow-lg shadow-orange-500/15 hover:scale-[1.01] transition-transform"
+          style={{ background: 'linear-gradient(135deg, #F69A72 0%, #EA7A52 100%)' }}
+        >
+          <div className="flex items-start justify-between gap-2 relative z-10">
+            <div className="space-y-1">
+              <span className="text-sm font-bold text-white/95">{t.bloodGlucoseCardTitle}</span>
+              <div dir="ltr" className="text-4xl font-extrabold tracking-tight pt-1">
+                {formatGlucose(dayStats.latestGlucose, unit)}
+                <span className="text-sm font-semibold text-white/85 ms-1.5">{unit}</span>
+              </div>
+              <div className="text-xs font-semibold text-white/90">
+                {t.dailyAverage}: <span dir="ltr">{formatGlucose(dayStats.avgGlucose, unit)} {unit}</span>
+              </div>
+            </div>
+            <AnimationSlot
+              slotId="card_glucose"
+              customAnimations={customAnimations}
+              fallback={<CardAnimGlucose />}
+              className="shrink-0 -me-2 -mt-2"
+            />
+          </div>
+          <p className="text-xs text-white/90 mt-2 leading-relaxed relative z-10 max-w-[85%]">
+            {t.bloodGlucoseCardDesc}
+          </p>
+        </div>
+
+        {/* 2. GLYCEMIC STABILITY / ENERGY SCORE CARD (Vibrant Sky Blue matching 42297.jpg) */}
+        <div
+          onClick={() => onNavigate('charts')}
+          className="relative overflow-hidden rounded-[28px] p-5 text-white cursor-pointer shadow-lg shadow-blue-500/15 hover:scale-[1.01] transition-transform"
+          style={{ background: 'linear-gradient(135deg, #629BFF 0%, #487DFB 100%)' }}
+        >
+          <div className="flex items-start justify-between gap-2 relative z-10">
+            <div className="space-y-1">
+              <span className="text-sm font-bold text-white/95">{t.glycemicScore}</span>
+              <div dir="ltr" className="text-4xl font-extrabold tracking-tight pt-1">
+                {dayStats.stabilityScore}
+                <span className="text-sm font-semibold text-white/85 ms-1">/100</span>
+              </div>
+              <div className="text-xs font-semibold text-white/90">
+                {t.readingsCount}: <span dir="ltr">{dayLogs.length}</span>
+              </div>
+            </div>
+            <AnimationSlot
+              slotId="card_energy"
+              customAnimations={customAnimations}
+              fallback={<CardAnimEnergy />}
+              className="shrink-0 -me-1 -mt-2"
+            />
+          </div>
+          <p className="text-xs text-white/90 mt-2 leading-relaxed relative z-10 max-w-[85%]">
+            {t.glycemicScoreDesc}
+          </p>
+        </div>
+
+        {/* 3. INSULIN & VASCULAR LOAD CARD (Rose Pink Gradient matching 42301.jpg) */}
+        <div
+          onClick={() => onNavigate('log')}
+          className="relative overflow-hidden rounded-[28px] p-5 text-white cursor-pointer shadow-lg shadow-pink-500/15 hover:scale-[1.01] transition-transform"
+          style={{ background: 'linear-gradient(135deg, #F782BC 0%, #E767A7 100%)' }}
+        >
+          <div className="flex items-start justify-between gap-2 relative z-10">
+            <div className="space-y-1">
+              <span className="text-sm font-bold text-white/95">{t.insulinCardTitle}</span>
+              <div dir="ltr" className="text-3xl font-extrabold pt-1">
+                {dayStats.totalInsulin} <span className="text-sm font-semibold text-white/85">{t.unitU}</span>
+              </div>
+              <div className="text-xs font-semibold text-white/90">
+                {t.bolusBasal}: <span dir="ltr">{dayStats.bolusInsulin}U / {dayStats.basalInsulin}U</span>
+              </div>
+            </div>
+            <AnimationSlot
+              slotId="card_insulin"
+              customAnimations={customAnimations}
+              fallback={<CardAnimInsulin />}
+              className="shrink-0 -me-2 -mt-2"
+            />
+          </div>
+          <p className="text-xs text-white/90 mt-2 leading-relaxed relative z-10">{t.insulinCardDesc}</p>
+        </div>
+
+        {/* 4. FITNESS & METABOLIC INDEX CARD (Emerald Teal Gradient matching 42301.jpg) */}
+        <div
+          onClick={() => onNavigate('profile')}
+          className="relative overflow-hidden rounded-[28px] p-5 text-white cursor-pointer shadow-lg shadow-emerald-600/15 hover:scale-[1.01] transition-transform"
+          style={{ background: 'linear-gradient(135deg, #32B892 0%, #1F9A77 100%)' }}
+        >
+          <div className="flex items-start justify-between gap-2 relative z-10">
+            <div className="space-y-1">
+              <span className="text-sm font-bold text-white/95">{t.fitnessCardTitle}</span>
+              <div className="text-2xl font-extrabold pt-1 capitalize">
+                {t[`act${profile.activityLevel.charAt(0).toUpperCase() + profile.activityLevel.slice(1)}`] ||
+                  profile.activityLevel}
+              </div>
+              <div dir="ltr" className="text-xs font-semibold text-white/90">
+                {profile.height} cm · {profile.weight} kg
+              </div>
+            </div>
+            <AnimationSlot
+              slotId="card_fitness"
+              customAnimations={customAnimations}
+              fallback={<CardAnimFitness />}
+              className="shrink-0 -me-2 -mt-2"
+            />
+          </div>
+          <p className="text-xs text-white/90 mt-2 leading-relaxed relative z-10">{t.fitnessCardDesc}</p>
+        </div>
+      </div>
+
+      {/* CRISP WHITE SAMSUNG HEALTH METRIC TILES (Food / Daily Activity Rings) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div
+          onClick={() => onNavigate('meals')}
+          className="bg-white rounded-[28px] p-5 border border-slate-100 shadow-sm hover:shadow-md cursor-pointer transition flex items-center justify-between"
+        >
+          <div className="space-y-2 flex-1">
+            <span className="text-sm font-bold text-slate-800">{t.nutritionCardTitle}</span>
+            <div dir="ltr" className="text-3xl font-extrabold text-slate-900">
+              {dayStats.totalCarbs}
+              <span className="text-sm font-semibold text-slate-500 ms-1">g Carbs</span>
+            </div>
+            <div dir="ltr" className="text-xs font-semibold text-slate-500">
+              {dayStats.totalCalories} {t.unitKcal} · {dayStats.totalProtein}g Protein
+            </div>
+            <div className="w-full max-w-[180px] h-2 bg-slate-100 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-emerald-500 rounded-full transition-all"
+                style={{ width: `${Math.min(100, (dayStats.totalCarbs / 200) * 100)}%` }}
+              />
+            </div>
+          </div>
+          <AnimationSlot
+            slotId="card_nutrition"
+            customAnimations={customAnimations}
+            fallback={<CardAnimHeartRings />}
+            className="shrink-0"
+          />
+        </div>
+
+        {/* Today's Quick Log List Tile */}
+        <div className="bg-white rounded-[28px] p-5 border border-slate-100 shadow-sm space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-bold text-slate-800">{t.dailyLogTable}</span>
+            <button onClick={() => onNavigate('log')} className="text-xs font-bold text-[#3B82F6] hover:underline">
+              {t.navLog} →
+            </button>
+          </div>
+          {dayLogs.length === 0 ? (
+            <p className="text-xs text-slate-400 py-4 text-center">{t.noReadingsToday}</p>
+          ) : (
+            <div className="space-y-2">
+              {dayLogs.slice(0, 3).map((l) => {
+                const col = getGlucoseStatusColor(l.glucose, profile.targetMin, profile.targetMax);
+                return (
+                  <div
+                    key={l.id}
+                    className="flex items-center justify-between bg-slate-50 rounded-2xl px-3.5 py-2 border border-slate-100"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <span
+                        dir="ltr"
+                        className="px-2.5 py-1 rounded-full text-xs font-extrabold text-white"
+                        style={{ backgroundColor: col }}
+                      >
+                        {formatGlucose(l.glucose, unit)}
+                      </span>
+                      <div>
+                        <div className="text-xs font-bold text-slate-800">{t[l.context] || l.context}</div>
+                        <div dir="ltr" className="text-[10px] text-slate-500">
+                          {l.time}
+                        </div>
+                      </div>
+                    </div>
+                    {l.insulinUnits > 0 && (
+                      <span className="text-[11px] font-bold text-blue-600 bg-blue-50 px-2.5 py-1 rounded-full">
+                        {l.insulinUnits} {t.unitU}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 12. GLUCOSE & INSULIN LOG VIEW + CLINICAL MODAL
+ * ========================================================================== */
+function LogView({ t, lang, profile, dayLogs, selectedDate, onAdd, onEdit, onDelete, onPreviewImage }) {
+  const unit = profile.unit || 'mg/dL';
+  const dual = formatDualDate(selectedDate, lang);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-extrabold text-slate-900">{t.dailyLogTable}</h2>
+          <p className="text-xs text-slate-500">
+            {dual.gregorian} · {dual.shamsi}
+          </p>
+        </div>
+        <button
+          onClick={onAdd}
+          className="px-4 py-2.5 rounded-full bg-[#3A4E6C] hover:bg-[#2C3E57] text-white text-xs font-bold flex items-center gap-1.5 shadow-md transition"
+        >
+          <Plus className="w-4 h-4 stroke-[2.5]" />
+          <span>{t.addReading}</span>
+        </button>
+      </div>
+
+      <div className="bg-white border border-slate-200/80 rounded-3xl overflow-hidden shadow-sm">
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 text-slate-500 border-b border-slate-200/80">
+              <tr>
+                <th className="py-3.5 px-4 text-start">{t.time}</th>
+                <th className="py-3.5 px-4 text-start">{t.glucose}</th>
+                <th className="py-3.5 px-4 text-start">{t.context}</th>
+                <th className="py-3.5 px-4 text-start">{t.insulin}</th>
+                <th className="py-3.5 px-4 text-start">{t.photo}</th>
+                <th className="py-3.5 px-4 text-end">{t.actions}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {dayLogs.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-12 text-center text-slate-400">
+                    {t.noReadingsToday}
+                  </td>
+                </tr>
+              ) : (
+                dayLogs.map((log) => {
+                  const col = getGlucoseStatusColor(log.glucose, profile.targetMin, profile.targetMax);
+                  return (
+                    <tr key={log.id} className="hover:bg-slate-50/70 transition">
+                      <td className="py-3 px-4 font-bold text-slate-700">
+                        <span dir="ltr">{log.time}</span>
+                      </td>
+                      <td className="py-3 px-4">
+                        <span
+                          dir="ltr"
+                          className="inline-flex items-center px-3 py-1 rounded-full font-extrabold text-white"
+                          style={{ backgroundColor: col }}
+                        >
+                          {formatGlucose(log.glucose, unit)} {unit}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 font-semibold text-slate-800">{t[log.context] || log.context}</td>
+                      <td className="py-3 px-4">
+                        {log.insulinUnits > 0 ? (
+                          <div>
+                            <span className="font-bold text-blue-600">
+                              {t[log.insulinType] || log.insulinType}{' '}
+                              <span dir="ltr">({log.insulinUnits} {t.unitU})</span>
+                            </span>
+                            {log.insulinTiming && (
+                              <div className="text-[10px] text-slate-500">{t[log.insulinTiming]}</div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-300">—</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        {log.photo ? (
+                          <img
+                            src={log.photo}
+                            alt="Attachment"
+                            onClick={() => onPreviewImage(log.photo)}
+                            className="w-9 h-9 rounded-xl object-cover border border-slate-200 cursor-pointer hover:scale-105 transition"
+                          />
+                        ) : (
+                          <span className="text-slate-300">—</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-end">
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            onClick={() => onEdit(log)}
+                            className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-slate-900"
+                          >
+                            <Edit3 className="w-4 h-4" />
+                          </button>
+                          <button
+                            onClick={() => onDelete(log.id)}
+                            className="p-1.5 rounded-lg hover:bg-rose-50 text-slate-400 hover:text-rose-600"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function LogFormModal({ t, lang, selectedDate, initialData, onClose, onSave, showToast }) {
+  const [form, setForm] = useState(
+    initialData || {
+      date: selectedDate,
+      time: getCurrentTimeHHMM(),
+      glucose: '',
+      context: 'ctxFasting',
+      insulinCategory: 'insNone',
+      insulinType: 'insNovoRapid',
+      insulinTiming: 'timBeforeMeal',
+      insulinUnits: '',
+      injectionTime: getCurrentTimeHHMM(),
+      photo: '',
+      notes: '',
+    }
+  );
+
+  const handlePhotoUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageFile(file, 640, 0.72);
+      setForm((f) => ({ ...f, photo: dataUrl }));
+    } catch {
+      showToast('Error loading image', 'error');
+    }
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (!form.glucose || isNaN(Number(form.glucose))) return;
+    onSave({
+      ...form,
+      glucose: Number(form.glucose),
+      insulinUnits: form.insulinCategory === 'insNone' ? 0 : Number(form.insulinUnits) || 0,
+    });
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+      <form
+        onSubmit={handleSubmit}
+        className="bg-white rounded-3xl max-w-lg w-full p-6 my-8 space-y-4 shadow-2xl border border-slate-100"
+      >
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-extrabold text-slate-900">{initialData ? t.editReading : t.addReading}</h3>
+          <button type="button" onClick={onClose} className="p-1.5 rounded-full hover:bg-slate-100 text-slate-500">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-slate-600 mb-1">{t.glucoseValue} (mg/dL)</label>
+            <input
+              type="number"
+              required
+              min="20"
+              max="600"
+              dir="ltr"
+              value={form.glucose}
+              onChange={(e) => setForm({ ...form, glucose: e.target.value })}
+              placeholder="112"
+              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-sm font-extrabold text-slate-900 focus:outline-none focus:border-[#3B82F6]"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold text-slate-600 mb-1">{t.time}</label>
+            <input
+              type="time"
+              required
+              dir="ltr"
+              value={form.time}
+              onChange={(e) => setForm({ ...form, time: e.target.value })}
+              className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-sm font-semibold text-slate-900 focus:outline-none focus:border-[#3B82F6]"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-slate-600 mb-1">{t.context}</label>
+          <select
+            value={form.context}
+            onChange={(e) => setForm({ ...form, context: e.target.value })}
+            className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-sm font-semibold text-slate-800 focus:outline-none focus:border-[#3B82F6]"
+          >
+            {[
+              'ctxFasting',
+              'ctxPreBreakfast',
+              'ctxPostBreakfast',
+              'ctxPreLunch',
+              'ctxPostLunch',
+              'ctxPreDinner',
+              'ctxPostDinner',
+              'ctxBedtime',
+              'ctxRandom',
+            ].map((c) => (
+              <option key={c} value={c}>
+                {t[c]}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Insulin Regimen Box */}
+        <div className="bg-blue-50/70 border border-blue-100 rounded-2xl p-4 space-y-3">
+          <div className="flex items-center gap-2 text-xs font-extrabold text-blue-700">
+            <Syringe className="w-4 h-4" />
+            <span>{t.insulinSection}</span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+            {['insNone', 'insShort', 'insLong', 'insCustom'].map((cat) => (
+              <button
+                type="button"
+                key={cat}
+                onClick={() =>
+                  setForm({
+                    ...form,
+                    insulinCategory: cat,
+                    insulinType: cat === 'insLong' ? 'insLantus' : cat === 'insShort' ? 'insNovoRapid' : '',
+                  })
+                }
+                className={`py-2 px-2 rounded-xl text-[10.5px] font-bold border transition ${
+                  form.insulinCategory === cat
+                    ? 'bg-[#3B82F6] border-[#3B82F6] text-white shadow-sm'
+                    : 'bg-white border-slate-200 text-slate-600'
+                }`}
+              >
+                {t[cat]}
+              </button>
+            ))}
+          </div>
+
+          {form.insulinCategory !== 'insNone' && (
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">{t.insulinType}</label>
+                {form.insulinCategory === 'insCustom' ? (
+                  <input
+                    type="text"
+                    value={form.insulinType}
+                    onChange={(e) => setForm({ ...form, insulinType: e.target.value })}
+                    className="w-full bg-white border border-slate-200 rounded-xl px-2.5 py-2 text-xs text-slate-800"
+                  />
+                ) : (
+                  <select
+                    value={form.insulinType}
+                    onChange={(e) => setForm({ ...form, insulinType: e.target.value })}
+                    className="w-full bg-white border border-slate-200 rounded-xl px-2.5 py-2 text-xs font-semibold text-slate-800"
+                  >
+                    {form.insulinCategory === 'insShort' ? (
+                      <>
+                        <option value="insNovoRapid">{t.insNovoRapid}</option>
+                        <option value="insRegular">{t.insRegular}</option>
+                      </>
+                    ) : (
+                      <option value="insLantus">{t.insLantus}</option>
+                    )}
+                  </select>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">{t.insulinTiming}</label>
+                <select
+                  value={form.insulinTiming}
+                  onChange={(e) => setForm({ ...form, insulinTiming: e.target.value })}
+                  className="w-full bg-white border border-slate-200 rounded-xl px-2.5 py-2 text-xs font-semibold text-slate-800"
+                >
+                  {['timBeforeMeal', 'timWithMeal', 'timCorrection', 'timBasal'].map((tm) => (
+                    <option key={tm} value={tm}>
+                      {t[tm]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">{t.insulinUnits}</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="0"
+                  max="150"
+                  dir="ltr"
+                  value={form.insulinUnits}
+                  onChange={(e) => setForm({ ...form, insulinUnits: e.target.value })}
+                  placeholder="6"
+                  className="w-full bg-white border border-slate-200 rounded-xl px-2.5 py-2 text-xs font-extrabold text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 mb-1">{t.injectionTime}</label>
+                <input
+                  type="time"
+                  dir="ltr"
+                  value={form.injectionTime}
+                  onChange={(e) => setForm({ ...form, injectionTime: e.target.value })}
+                  className="w-full bg-white border border-slate-200 rounded-xl px-2.5 py-2 text-xs text-slate-800"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Photo & Notes */}
+        <div className="flex items-center gap-3">
+          <label className="cursor-pointer px-3.5 py-2 rounded-xl bg-slate-50 border border-dashed border-slate-300 hover:border-[#3B82F6] text-xs font-semibold text-slate-600 flex items-center gap-2">
+            <Camera className="w-4 h-4 text-[#3B82F6]" />
+            <span>{t.attachPhoto}</span>
+            <input type="file" accept="image/*" onChange={handlePhotoUpload} className="hidden" />
+          </label>
+          {form.photo && (
+            <img src={form.photo} alt="Attached" className="w-10 h-10 rounded-xl object-cover border border-slate-200" />
+          )}
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-slate-600 mb-1">{t.notes}</label>
+          <input
+            type="text"
+            value={form.notes}
+            onChange={(e) => setForm({ ...form, notes: e.target.value })}
+            placeholder={t.notesPlaceholder}
+            className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs text-slate-800 focus:outline-none focus:border-[#3B82F6]"
+          />
+        </div>
+
+        <div className="flex items-center justify-end gap-2 pt-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2.5 rounded-full bg-slate-100 text-slate-700 text-xs font-bold hover:bg-slate-200"
+          >
+            {t.cancel}
+          </button>
+          <button
+            type="submit"
+            className="px-6 py-2.5 rounded-full bg-[#3A4E6C] hover:bg-[#2C3E57] text-white text-xs font-extrabold shadow-md transition"
+          >
+            {t.save}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 13. NUTRITION, IRANIAN & CLINICAL FOOD DATABASE + AI ANALYZER VIEW
+ * ========================================================================== */
+function MealsAndAIView({ t, lang, selectedDate, dayMeals, dayStats, onAddMeal, onDeleteMeal, showToast }) {
+  const [mealType, setMealType] = useState('mealLunch');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [portion, setPortion] = useState(1);
+
+  const [aiText, setAiText] = useState('');
+  const [aiPhoto, setAiPhoto] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiResult, setAiResult] = useState(null);
+
+  const filteredFoods = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return FOOD_DATABASE;
+    return FOOD_DATABASE.filter((f) => f.nameFa.toLowerCase().includes(q) || f.nameEn.toLowerCase().includes(q));
+  }, [searchQuery]);
+
+  const handleAddFood = (food) => {
+    const mult = Number(portion) || 1;
+    onAddMeal({
+      date: selectedDate,
+      mealType,
+      nameFa: food.nameFa,
+      nameEn: food.nameEn,
+      portion: mult,
+      carbs: Math.round(food.carbs * mult * 10) / 10,
+      protein: Math.round(food.protein * mult * 10) / 10,
+      calories: Math.round(food.calories * mult),
+    });
+    showToast(lang === 'fa' ? 'به جدول تغذیه اضافه شد' : 'Logged to daily nutrition ledger');
+  };
+
+  const handleAiPhoto = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      setAiPhoto(await compressImageFile(file, 640, 0.75));
+    } catch {
+      showToast('Error reading image', 'error');
+    }
+  };
+
+  const handleAnalyzeAI = async () => {
+    if (!aiText.trim() && !aiPhoto) return;
+    setAiLoading(true);
+    setAiResult(null);
+    try {
+      setAiResult(await analyzeMealWithGemini(aiText, aiPhoto));
+    } catch {
+      showToast(lang === 'fa' ? 'خطا در ارتباط با هوش مصنوعی' : 'AI meal analysis unavailable', 'error');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap gap-2">
+        {['mealBreakfast', 'mealLunch', 'mealDinner', 'mealSnack'].map((mt) => (
+          <button
+            key={mt}
+            onClick={() => setMealType(mt)}
+            className={`px-4 py-2 rounded-full text-xs font-bold transition ${
+              mealType === mt
+                ? 'bg-[#3A4E6C] text-white shadow-md'
+                : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
+            }`}
+          >
+            {t[mt]}
+          </button>
+        ))}
+      </div>
+
+      {/* AI MEAL ANALYZER (Soft Orchid-Blue Gradient Card) */}
+      <div
+        className="rounded-[28px] p-5 text-white shadow-lg space-y-4"
+        style={{ background: 'linear-gradient(135deg, #6366F1 0%, #8B5CF6 100%)' }}
+      >
+        <div>
+          <h3 className="text-base font-extrabold flex items-center gap-2">
+            <Sparkles className="w-5 h-5 text-amber-300" />
+            <span>{t.aiAnalyzerTitle}</span>
+          </h3>
+          <p className="text-xs text-white/85 mt-1">{t.aiAnalyzerDesc}</p>
+        </div>
+
+        <div className="flex flex-col sm:flex-row gap-2.5">
+          <input
+            type="text"
+            value={aiText}
+            onChange={(e) => setAiText(e.target.value)}
+            placeholder={t.aiTextPlaceholder}
+            className="flex-1 bg-white/95 text-slate-900 placeholder:text-slate-400 rounded-2xl px-4 py-2.5 text-xs font-medium focus:outline-none"
+          />
+          <label className="cursor-pointer px-4 py-2.5 rounded-2xl bg-white/20 hover:bg-white/30 text-white text-xs font-bold flex items-center justify-center gap-2 shrink-0 transition">
+            <Camera className="w-4 h-4" />
+            <span>{t.aiUploadFood}</span>
+            <input type="file" accept="image/*" onChange={handleAiPhoto} className="hidden" />
+          </label>
+          <button
+            onClick={handleAnalyzeAI}
+            disabled={aiLoading || (!aiText.trim() && !aiPhoto)}
+            className="px-5 py-2.5 rounded-2xl bg-white text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 text-xs font-extrabold flex items-center justify-center gap-2 shrink-0 transition shadow"
+          >
+            {aiLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+            <span>{aiLoading ? t.aiAnalyzing : t.aiAnalyzeBtn}</span>
+          </button>
+        </div>
+
+        {aiPhoto && (
+          <div className="relative inline-block">
+            <img src={aiPhoto} alt="Meal" className="h-20 rounded-2xl border-2 border-white/60" />
+            <button
+              onClick={() => setAiPhoto('')}
+              className="absolute -top-2 -end-2 bg-rose-500 text-white rounded-full p-1"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
+
+        {aiResult && (
+          <div className="bg-white text-slate-900 rounded-2xl p-4 space-y-3 shadow-lg">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-extrabold text-sm">{lang === 'fa' ? aiResult.nameFa : aiResult.nameEn}</div>
+              <span className="text-[11px] px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 font-bold">
+                {t.glycemicImpact}:{' '}
+                {aiResult.glycemicImpact === 'low' ? t.giLow : aiResult.glycemicImpact === 'high' ? t.giHigh : t.giMedium}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-amber-50 rounded-xl p-2">
+                <div className="text-[10px] font-semibold text-amber-700">{t.carbs}</div>
+                <div dir="ltr" className="text-sm font-extrabold text-amber-900">{aiResult.carbs}g</div>
+              </div>
+              <div className="bg-sky-50 rounded-xl p-2">
+                <div className="text-[10px] font-semibold text-sky-700">{t.protein}</div>
+                <div dir="ltr" className="text-sm font-extrabold text-sky-900">{aiResult.protein}g</div>
+              </div>
+              <div className="bg-emerald-50 rounded-xl p-2">
+                <div className="text-[10px] font-semibold text-emerald-700">{t.calories}</div>
+                <div dir="ltr" className="text-sm font-extrabold text-emerald-900">{aiResult.calories}</div>
+              </div>
+            </div>
+            {(aiResult.noteEn || aiResult.noteFa) && (
+              <p className="text-xs text-slate-600">{lang === 'fa' ? aiResult.noteFa : aiResult.noteEn}</p>
+            )}
+            <button
+              onClick={() => {
+                onAddMeal({
+                  date: selectedDate,
+                  mealType,
+                  nameFa: aiResult.nameFa,
+                  nameEn: aiResult.nameEn,
+                  portion: 1,
+                  carbs: aiResult.carbs,
+                  protein: aiResult.protein,
+                  calories: aiResult.calories,
+                });
+                setAiResult(null);
+                setAiText('');
+                setAiPhoto('');
+                showToast(lang === 'fa' ? 'به جدول اضافه شد' : 'Added to ledger');
+              }}
+              className="w-full py-2.5 rounded-xl bg-[#3A4E6C] hover:bg-[#2C3E57] text-white text-xs font-extrabold transition"
+            >
+              {t.aiAddResult}
+            </button>
+          </div>
+        )}
+
+        <p className="text-[10.5px] text-white/80 flex items-center gap-1.5">
+          <Info className="w-3.5 h-3.5 shrink-0" />
+          <span>{t.aiDisclaimer}</span>
+        </p>
+      </div>
+
+      {/* FOOD DATABASE + DAILY MACRO LEDGER */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="bg-white border border-slate-200/80 rounded-3xl p-5 shadow-sm space-y-3">
+          <h3 className="text-sm font-extrabold text-slate-900">{t.iranianFoodsTitle}</h3>
+          <div className="flex gap-2">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute top-2.5 start-3" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t.searchFoodPlaceholder}
+                className="w-full bg-slate-50 border border-slate-200 rounded-2xl ps-9 pe-3 py-2 text-xs text-slate-800 focus:outline-none focus:border-[#3B82F6]"
+              />
+            </div>
+            <div className="flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-2xl px-2.5">
+              <span className="text-[11px] text-slate-500">{t.portion}:</span>
+              <input
+                type="number"
+                step="0.5"
+                min="0.5"
+                max="10"
+                dir="ltr"
+                value={portion}
+                onChange={(e) => setPortion(e.target.value)}
+                className="w-10 bg-transparent text-xs font-extrabold text-slate-900 text-center focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="max-h-80 overflow-y-auto space-y-2 pe-1">
+            {filteredFoods.map((food) => (
+              <div
+                key={food.id}
+                className="flex items-center justify-between bg-slate-50/80 border border-slate-100 rounded-2xl px-3.5 py-2.5 hover:border-blue-200 transition"
+              >
+                <div>
+                  <div className="text-xs font-bold text-slate-800">{lang === 'fa' ? food.nameFa : food.nameEn}</div>
+                  <div dir="ltr" className="text-[11px] text-slate-500 mt-0.5">
+                    Carbs: {food.carbs}g · Protein: {food.protein}g · {food.calories} kcal
+                  </div>
+                </div>
+                <button
+                  onClick={() => handleAddFood(food)}
+                  className="p-2 rounded-full bg-blue-50 hover:bg-[#3A4E6C] text-[#3A4E6C] hover:text-white transition"
+                >
+                  <Plus className="w-4 h-4 stroke-[2.5]" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200/80 rounded-3xl p-5 shadow-sm space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-extrabold text-slate-900">{t.dailyMacroTable}</h3>
+            <span dir="ltr" className="text-xs font-extrabold text-emerald-600 bg-emerald-50 px-3 py-1 rounded-full">
+              {dayStats.totalCalories} {t.unitKcal}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="bg-amber-50/80 rounded-2xl p-3">
+              <div className="flex justify-between text-xs mb-1">
+                <span className="font-semibold text-amber-800">{t.carbs}</span>
+                <span dir="ltr" className="font-extrabold text-amber-900">{dayStats.totalCarbs}g / 200g</span>
+              </div>
+              <div className="h-1.5 bg-amber-200/70 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-amber-500 rounded-full"
+                  style={{ width: `${Math.min(100, (dayStats.totalCarbs / 200) * 100)}%` }}
+                />
+              </div>
+            </div>
+            <div className="bg-sky-50/80 rounded-2xl p-3">
+              <div className="flex justify-between text-xs mb-1">
+                <span className="font-semibold text-sky-800">{t.protein}</span>
+                <span dir="ltr" className="font-extrabold text-sky-900">{dayStats.totalProtein}g / 100g</span>
+              </div>
+              <div className="h-1.5 bg-sky-200/70 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-sky-500 rounded-full"
+                  style={{ width: `${Math.min(100, (dayStats.totalProtein / 100) * 100)}%` }}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="text-slate-500 border-b border-slate-200">
+                <tr>
+                  <th className="py-2 text-start">{t.foodItem}</th>
+                  <th className="py-2 text-start">{t.meal}</th>
+                  <th className="py-2 text-center">{t.carbs}</th>
+                  <th className="py-2 text-center">{t.protein}</th>
+                  <th className="py-2 text-end"></th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {dayMeals.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-slate-400">
+                      {t.noMealsToday}
+                    </td>
+                  </tr>
+                ) : (
+                  dayMeals.map((m) => (
+                    <tr key={m.id}>
+                      <td className="py-2.5 font-bold text-slate-800">{lang === 'fa' ? m.nameFa : m.nameEn}</td>
+                      <td className="py-2.5 text-slate-500">{t[m.mealType]}</td>
+                      <td dir="ltr" className="py-2.5 text-center font-bold text-amber-600">{m.carbs}g</td>
+                      <td dir="ltr" className="py-2.5 text-center font-bold text-sky-600">{m.protein}g</td>
+                      <td className="py-2.5 text-end">
+                        <button onClick={() => onDeleteMeal(m.id)} className="p-1 text-slate-400 hover:text-rose-600">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 14. CLINICAL ANALYTICS & BAR CHARTS VIEW (TIR, GMI, CV%, 7D, 30D)
+ * ========================================================================== */
+function ChartsView({ t, lang, profile, logs, meals, selectedDate }) {
+  const [range, setRange] = useState('hourly');
+  const unit = profile.unit || 'mg/dL';
+
+  const hourlyData = useMemo(() => {
+    return logs
+      .filter((l) => l.date === selectedDate)
+      .sort((a, b) => a.time.localeCompare(b.time))
+      .map((l) => ({
+        label: l.time,
+        value: Number(l.glucose),
+        displayVal: Number(formatGlucose(l.glucose, unit)),
+        context: t[l.context] || l.context,
+      }));
+  }, [logs, selectedDate, unit, t]);
+
+  const buildRangeStats = useCallback(
+    (numDays) => {
+      const rows = [];
+      for (let i = numDays - 1; i >= 0; i--) {
+        const dISO = shiftDateISO(selectedDate, -i);
+        const dLogs = logs.filter((l) => l.date === dISO);
+        const dMeals = meals.filter((m) => m.date === dISO);
+        const dual = formatDualDate(dISO, lang, true);
+        const avg =
+          dLogs.length > 0 ? Math.round(dLogs.reduce((s, l) => s + Number(l.glucose), 0) / dLogs.length) : 0;
+        const min = dLogs.length > 0 ? Math.min(...dLogs.map((l) => Number(l.glucose))) : 0;
+        const max = dLogs.length > 0 ? Math.max(...dLogs.map((l) => Number(l.glucose))) : 0;
+        const insulin = dLogs.reduce((s, l) => s + (Number(l.insulinUnits) || 0), 0);
+        const carbs = Math.round(dMeals.reduce((s, m) => s + (Number(m.carbs) || 0), 0));
+
+        rows.push({
+          dateISO: dISO,
+          label: lang === 'fa' ? dual.shamsiShort : dual.gregorian,
+          shamsi: dual.shamsi,
+          gregorian: dual.gregorian,
+          count: dLogs.length,
+          value: avg,
+          displayVal: avg > 0 ? Number(formatGlucose(avg, unit)) : 0,
+          min,
+          max,
+          insulin,
+          carbs,
+        });
+      }
+
+      const validLogs = logs.filter(
+        (l) => l.date >= shiftDateISO(selectedDate, -(numDays - 1)) && l.date <= selectedDate
+      );
+      const vals = validLogs.map((l) => Number(l.glucose));
+      const overallAvg = vals.length > 0 ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+      const inRangeCount = vals.filter((v) => v >= profile.targetMin && v <= profile.targetMax).length;
+      const tir = vals.length > 0 ? Math.round((inRangeCount / vals.length) * 100) : 0;
+      const estHbA1c = overallAvg ? ((overallAvg + 46.7) / 28.7).toFixed(1) : '--';
+
+      // Clinical Glycemic Variability CV% = (SD / Mean) * 100 (Target <= 36%)
+      let cvPercent = '--';
+      if (vals.length > 1 && overallAvg) {
+        const variance = vals.reduce((acc, v) => acc + Math.pow(v - overallAvg, 2), 0) / vals.length;
+        cvPercent = `${Math.round((Math.sqrt(variance) / overallAvg) * 100)}%`;
+      }
+
+      const activeDays = rows.filter((r) => r.count > 0).length || 1;
+      const avgDailyInsulin = (rows.reduce((s, r) => s + r.insulin, 0) / activeDays).toFixed(1);
+      const avgDailyCarbs = Math.round(rows.reduce((s, r) => s + r.carbs, 0) / activeDays);
+
+      return { rows, overallAvg: overallAvg ? Math.round(overallAvg) : null, tir, estHbA1c, cvPercent, avgDailyInsulin, avgDailyCarbs };
+    },
+    [logs, meals, selectedDate, lang, unit, profile.targetMin, profile.targetMax]
+  );
+
+  const stats7 = useMemo(() => buildRangeStats(7), [buildRangeStats]);
+  const stats30 = useMemo(() => buildRangeStats(30), [buildRangeStats]);
+
+  const activeData = range === 'hourly' ? hourlyData : range === '7d' ? stats7.rows : stats30.rows;
+  const activeStats = range === '7d' ? stats7 : stats30;
+  const activeAvg =
+    range === 'hourly'
+      ? hourlyData.length
+        ? Math.round(hourlyData.reduce((s, x) => s + x.value, 0) / hourlyData.length)
+        : null
+      : activeStats.overallAvg;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex bg-white border border-slate-200 rounded-full p-1 shadow-sm">
+          {[
+            { id: 'hourly', label: t.chartHourly },
+            { id: '7d', label: t.chart7Days },
+            { id: '30d', label: t.chart30Days },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              onClick={() => setRange(tab.id)}
+              className={`px-4 py-1.5 rounded-full text-xs font-bold transition ${
+                range === tab.id ? 'bg-[#3A4E6C] text-white shadow' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-3 text-[11px] font-semibold text-slate-600">
+          <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-[#0EA5E9]" /> {t.low}</span>
+          <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-[#10B981]" /> {t.inRange}</span>
+          <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-[#E11D48]" /> {t.high}</span>
+        </div>
+      </div>
+
+      {/* Clinical KPI Summary Strip (eAG, TIR, GMI/HbA1c, CV%) */}
+      {range !== 'hourly' && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-4 shadow-sm">
+            <div className="text-[11px] font-semibold text-slate-500">{t.overallAvg}</div>
+            <div dir="ltr" className="text-2xl font-extrabold text-slate-900 mt-1">
+              {formatGlucose(activeStats.overallAvg, unit)} <span className="text-xs font-normal text-slate-400">{unit}</span>
+            </div>
+          </div>
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-4 shadow-sm">
+            <div className="text-[11px] font-semibold text-slate-500">{t.timeInRange}</div>
+            <div dir="ltr" className="text-2xl font-extrabold text-emerald-600 mt-1">{activeStats.tir}%</div>
+          </div>
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-4 shadow-sm">
+            <div className="text-[11px] font-semibold text-slate-500">{t.estHbA1c}</div>
+            <div dir="ltr" className="text-2xl font-extrabold text-blue-600 mt-1">{activeStats.estHbA1c}%</div>
+          </div>
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-4 shadow-sm">
+            <div className="text-[11px] font-semibold text-slate-500">{t.glycemicVar}</div>
+            <div dir="ltr" className="text-2xl font-extrabold text-indigo-600 mt-1">{activeStats.cvPercent}</div>
+          </div>
+        </div>
+      )}
+
+      {/* BAR CHART CARD */}
+      <div className="bg-white border border-slate-200/80 rounded-3xl p-5 shadow-sm">
+        <div className="flex items-center justify-between mb-4">
+          <h3 className="text-sm font-extrabold text-slate-900">
+            {range === 'hourly' ? t.chartHourly : range === '7d' ? t.chart7Days : t.chart30Days}
+          </h3>
+          {activeAvg && (
+            <span className="text-xs font-bold text-[#3A4E6C] bg-slate-100 px-3 py-1 rounded-full">
+              {t.avgLine}: <span dir="ltr">{formatGlucose(activeAvg, unit)} {unit}</span>
+            </span>
+          )}
+        </div>
+
+        <div dir="ltr" className="w-full h-72">
+          {activeData.length === 0 ? (
+            <div className="h-full flex items-center justify-center text-xs text-slate-400">{t.noReadingsToday}</div>
+          ) : (
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={activeData} margin={{ top: 10, right: 12, left: -16, bottom: 5 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                <XAxis dataKey="label" stroke="#64748B" fontSize={11} tickLine={false} />
+                <YAxis stroke="#64748B" fontSize={11} tickLine={false} />
+                <Tooltip
+                  cursor={{ fill: 'rgba(59,130,246,0.06)' }}
+                  content={({ active, payload }) => {
+                    if (!active || !payload?.length) return null;
+                    const item = payload[0].payload;
+                    return (
+                      <div
+                        dir={lang === 'fa' ? 'rtl' : 'ltr'}
+                        className="bg-white border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs shadow-xl"
+                      >
+                        <div className="font-bold text-slate-800 mb-1">
+                          {item.shamsi ? `${item.gregorian} (${item.shamsi})` : item.label}
+                        </div>
+                        <div className="font-extrabold text-blue-600">
+                          {t.glucose}: <span dir="ltr">{item.displayVal} {unit}</span>
+                        </div>
+                        {item.context && <div className="text-slate-500 mt-0.5">{item.context}</div>}
+                      </div>
+                    );
+                  }}
+                />
+                {activeAvg && (
+                  <ReferenceLine
+                    y={Number(formatGlucose(activeAvg, unit))}
+                    stroke="#F59E0B"
+                    strokeDasharray="4 4"
+                    strokeWidth={2}
+                  />
+                )}
+                <Bar dataKey="displayVal" radius={[8, 8, 0, 0]} maxBarSize={36}>
+                  {activeData.map((entry, idx) => (
+                    <Cell
+                      key={idx}
+                      fill={
+                        entry.value === 0
+                          ? '#E2E8F0'
+                          : getGlucoseStatusColor(entry.value, profile.targetMin, profile.targetMax)
+                      }
+                    />
+                  ))}
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </div>
+
+      {/* STATISTICAL TABLE */}
+      {range !== 'hourly' && (
+        <div className="bg-white border border-slate-200/80 rounded-3xl overflow-hidden shadow-sm">
+          <div className="px-5 py-3.5 border-b border-slate-100 font-extrabold text-sm text-slate-900">
+            {range === '7d' ? t.statsTable7 : t.statsTable30}
+          </div>
+          <div className="overflow-x-auto max-h-96">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 text-slate-500 sticky top-0">
+                <tr>
+                  <th className="py-2.5 px-4 text-start">{t.date}</th>
+                  <th className="py-2.5 px-4 text-center">{t.readingsCount}</th>
+                  <th className="py-2.5 px-4 text-center">{t.dailyAverage}</th>
+                  <th className="py-2.5 px-4 text-center">{t.minMax}</th>
+                  <th className="py-2.5 px-4 text-center">{t.insulin}</th>
+                  <th className="py-2.5 px-4 text-center">{t.carbs}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {activeStats.rows
+                  .slice()
+                  .reverse()
+                  .map((r) => (
+                    <tr key={r.dateISO} className="hover:bg-slate-50/70">
+                      <td className="py-2.5 px-4">
+                        <div className="font-bold text-slate-800">{r.gregorian}</div>
+                        <div className="text-[10px] text-slate-500">{r.shamsi}</div>
+                      </td>
+                      <td dir="ltr" className="py-2.5 px-4 text-center text-slate-600">{r.count}</td>
+                      <td dir="ltr" className="py-2.5 px-4 text-center font-extrabold">
+                        {r.value > 0 ? (
+                          <span style={{ color: getGlucoseStatusColor(r.value, profile.targetMin, profile.targetMax) }}>
+                            {formatGlucose(r.value, unit)} {unit}
+                          </span>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td dir="ltr" className="py-2.5 px-4 text-center text-slate-500">
+                        {r.count > 0 ? `${formatGlucose(r.min, unit)} - ${formatGlucose(r.max, unit)}` : '—'}
+                      </td>
+                      <td dir="ltr" className="py-2.5 px-4 text-center font-bold text-blue-600">
+                        {r.insulin > 0 ? `${r.insulin} ${t.unitU}` : '—'}
+                      </td>
+                      <td dir="ltr" className="py-2.5 px-4 text-center font-bold text-amber-600">
+                        {r.carbs > 0 ? `${r.carbs}${t.unitG}` : '—'}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 15. ANIMATION DEVELOPER STUDIO & MEDIA GALLERY VIEW
+ * ========================================================================== */
+function AnimationStudioAndMediaView({
+  t,
+  lang,
+  profile,
+  customAnimations,
+  onSaveAnimation,
+  mediaItems,
+  onSaveMedia,
+  onDeleteMedia,
+  onPreviewImage,
+  showToast,
+}) {
+  const [subTab, setSubTab] = useState('slots'); // slots | gallery
+  const [selectedSlot, setSelectedSlot] = useState('onboarding_welcome');
+  const [customSlotId, setCustomSlotId] = useState('');
+  const [animType, setAnimType] = useState('upload'); // upload | svg | url
+  const [svgInput, setSvgInput] = useState(
+    `<svg viewBox="0 0 120 120" width="120" height="120" xmlns="http://www.w3.org/2000/svg">\n  <circle cx="60" cy="60" r="42" fill="#3B82F6" opacity="0.2" />\n  <circle cx="60" cy="60" r="24" fill="#10B981">\n    <animate attributeName="r" values="20;28;20" dur="1.8s" repeatCount="indefinite" />\n  </circle>\n</svg>`
+  );
+  const [urlInput, setUrlInput] = useState('');
+  const [uploadedPreview, setUploadedPreview] = useState('');
+
+  // Media gallery state
+  const [mediaFilter, setMediaFilter] = useState('catAll');
+  const [caption, setCaption] = useState('');
+  const [category, setCategory] = useState('catMeal');
+
+  const allSlots = useMemo(() => {
+    const builtInIds = new Set(ANIMATION_SLOT_CATALOG.map((s) => s.id));
+    const extras = Object.keys(customAnimations || {})
+      .filter((k) => !builtInIds.has(k))
+      .map((k) => ({ id: k, labelEn: `Custom: ${k}`, labelFa: `سفارشی: ${k}` }));
+    return [...ANIMATION_SLOT_CATALOG, ...extras];
+  }, [customAnimations]);
+
+  const handleUploadAnimFile = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageFile(file, 720, 0.8);
+      setUploadedPreview(dataUrl);
+    } catch {
+      showToast(lang === 'fa' ? 'حجم فایل باید کمتر از ۷۵۰ کیلوبایت باشد' : 'File must be under 750KB', 'error');
+    }
+  };
+
+  const handleApplyAnimation = async () => {
+    const targetId = customSlotId.trim() || selectedSlot;
+    let content = '';
+    if (animType === 'svg') content = svgInput.trim();
+    else if (animType === 'url') content = urlInput.trim();
+    else content = uploadedPreview;
+
+    if (!content) return;
+    await onSaveAnimation(targetId, {
+      type: animType,
+      content,
+      updatedAt: Date.now(),
+    });
+    if (customSlotId.trim()) {
+      setSelectedSlot(customSlotId.trim());
+      setCustomSlotId('');
+    }
+    showToast(lang === 'fa' ? 'انیمیشن با موفقیت روی برنامه اعمال شد!' : 'Animation injected live into app!');
+  };
+
+  const handleResetSlot = async () => {
+    await onSaveAnimation(selectedSlot, null);
+    showToast(lang === 'fa' ? 'به انیمیشن پیش‌فرض بازگشت' : 'Reset to built-in animation');
+  };
+
+  const handleExportManifest = () => {
+    const blob = new Blob([JSON.stringify(customAnimations, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'glucopulse-animations-manifest.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleUploadGallery = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageFile(file, 720, 0.78);
+      await onSaveMedia({
+        dataUrl,
+        caption: caption.trim() || file.name,
+        category: file.type === 'image/gif' ? 'catGif' : category,
+        isGif: file.type === 'image/gif',
+      });
+      setCaption('');
+      showToast(lang === 'fa' ? 'فایل ذخیره شد!' : 'Media saved!');
+    } catch {
+      showToast('Upload failed (max 750KB for GIF)', 'error');
+    }
+  };
+
+  const filteredMedia = mediaFilter === 'catAll' ? mediaItems : mediaItems.filter((m) => m.category === mediaFilter);
+
+  return (
+    <div className="space-y-5">
+      {/* Header & Sub-tabs */}
+      <div className="bg-white border border-slate-200/80 rounded-3xl p-5 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
+              <Wand2 className="w-5 h-5 text-[#3B82F6]" />
+              <span>{t.studioTitle}</span>
+            </h2>
+            <p className="text-xs text-slate-500 mt-1">{t.studioDesc}</p>
+          </div>
+
+          <div className="inline-flex bg-slate-100 rounded-full p-1">
+            <button
+              onClick={() => setSubTab('slots')}
+              className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition ${
+                subTab === 'slots' ? 'bg-[#3A4E6C] text-white' : 'text-slate-600'
+              }`}
+            >
+              {t.studioTabSlots}
+            </button>
+            <button
+              onClick={() => setSubTab('gallery')}
+              className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition ${
+                subTab === 'gallery' ? 'bg-[#3A4E6C] text-white' : 'text-slate-600'
+              }`}
+            >
+              {t.studioTabGallery}
+            </button>
+          </div>
+        </div>
+
+        {/* DEVELOPER ANIMATION INJECTION STUDIO */}
+        {subTab === 'slots' && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 pt-2">
+            {/* Controls Column */}
+            <div className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">{t.slotLabel}</label>
+                <select
+                  value={selectedSlot}
+                  onChange={(e) => setSelectedSlot(e.target.value)}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs font-semibold text-slate-800 focus:outline-none focus:border-[#3B82F6]"
+                >
+                  {allSlots.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {lang === 'fa' ? s.labelFa : s.labelEn} {customAnimations?.[s.id] ? '★ (Custom)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">{t.customSlotName}</label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={customSlotId}
+                  onChange={(e) => setCustomSlotId(e.target.value)}
+                  placeholder="e.g., custom_banner_01"
+                  className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2 text-xs text-slate-800 focus:outline-none focus:border-[#3B82F6]"
+                />
+              </div>
+
+              {/* Input Type Selector */}
+              <div className="grid grid-cols-3 gap-2">
+                {[
+                  { id: 'upload', label: t.animTypeUpload, icon: Upload },
+                  { id: 'svg', label: t.animTypeSvg, icon: Code2 },
+                  { id: 'url', label: t.animTypeUrl, icon: Globe },
+                ].map((mode) => {
+                  const Icon = mode.icon;
+                  return (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => setAnimType(mode.id)}
+                      className={`py-2.5 px-2 rounded-2xl border text-[11px] font-bold flex flex-col items-center gap-1 transition ${
+                        animType === mode.id
+                          ? 'bg-blue-50 border-[#3B82F6] text-blue-700'
+                          : 'bg-white border-slate-200 text-slate-600'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4" />
+                      <span className="text-center leading-tight">{mode.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Dynamic Input Area */}
+              {animType === 'upload' && (
+                <label className="cursor-pointer w-full py-6 px-4 rounded-2xl border-2 border-dashed border-slate-300 hover:border-[#3B82F6] bg-slate-50 flex flex-col items-center gap-2 text-xs font-bold text-slate-600 transition">
+                  <Upload className="w-6 h-6 text-[#3B82F6]" />
+                  <span>{t.uploadMediaBtn} (GIF, SVG, PNG, WebP)</span>
+                  <input
+                    type="file"
+                    accept="image/gif,image/svg+xml,image/png,image/jpeg,image/webp"
+                    onChange={handleUploadAnimFile}
+                    className="hidden"
+                  />
+                </label>
+              )}
+
+              {animType === 'svg' && (
+                <textarea
+                  dir="ltr"
+                  rows={6}
+                  value={svgInput}
+                  onChange={(e) => setSvgInput(e.target.value)}
+                  className="w-full bg-slate-900 text-emerald-300 font-mono text-[11px] rounded-2xl p-3.5 focus:outline-none focus:ring-2 focus:ring-[#3B82F6]"
+                />
+              )}
+
+              {animType === 'url' && (
+                <input
+                  type="url"
+                  dir="ltr"
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  placeholder="https://example.com/animation.gif"
+                  className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs text-slate-800 focus:outline-none focus:border-[#3B82F6]"
+                />
+              )}
+
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  onClick={handleApplyAnimation}
+                  className="flex-1 py-2.5 px-4 rounded-full bg-[#3A4E6C] hover:bg-[#2C3E57] text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-md transition"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span>{t.applyAnim}</span>
+                </button>
+                {customAnimations?.[selectedSlot] && (
+                  <button
+                    onClick={handleResetSlot}
+                    className="py-2.5 px-4 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-bold flex items-center gap-1.5 transition"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{t.resetAnim}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Live Sandbox Preview Column */}
+            <div className="bg-slate-50 border border-slate-200 rounded-3xl p-5 flex flex-col items-center justify-between min-h-[280px]">
+              <div className="w-full flex items-center justify-between text-xs">
+                <span className="font-extrabold text-slate-700">Live Slot Preview</span>
+                <span dir="ltr" className="px-2.5 py-0.5 rounded-full bg-white border border-slate-200 font-mono text-[10px] text-slate-500">
+                  {customSlotId.trim() || selectedSlot}
+                </span>
+              </div>
+
+              <div className="my-4 w-full flex items-center justify-center min-h-[170px]">
+                {animType === 'svg' && svgInput ? (
+                  <div dangerouslySetInnerHTML={{ __html: svgInput }} />
+                ) : animType === 'upload' && uploadedPreview ? (
+                  <img src={uploadedPreview} alt="Uploaded" className="max-h-44 rounded-2xl shadow" />
+                ) : animType === 'url' && urlInput ? (
+                  <img src={urlInput} alt="URL Preview" className="max-h-44 rounded-2xl shadow" />
+                ) : (
+                  <AnimationSlot
+                    slotId={selectedSlot}
+                    customAnimations={customAnimations}
+                    fallback={
+                      selectedSlot === 'onboarding_age' ? (
+                        <OnboardingAgeAllThreeThinking />
+                      ) : selectedSlot === 'card_glucose' ? (
+                        <CardAnimGlucose />
+                      ) : selectedSlot === 'card_energy' ? (
+                        <CardAnimEnergy />
+                      ) : selectedSlot === 'card_fitness' ? (
+                        <CardAnimFitness />
+                      ) : selectedSlot === 'card_insulin' ? (
+                        <CardAnimInsulin />
+                      ) : selectedSlot === 'onboarding_gender_female' ? (
+                        <CharacterAvatarSVG gender="female" />
+                      ) : selectedSlot === 'onboarding_gender_other' ? (
+                        <CharacterAvatarSVG gender="other" />
+                      ) : (
+                        <CharacterAvatarSVG gender={profile.gender} />
+                      )
+                    }
+                  />
+                )}
+              </div>
+
+              <button
+                onClick={handleExportManifest}
+                className="w-full py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-bold flex items-center justify-center gap-1.5 transition"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{t.exportManifest}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* MEDIA GALLERY SUB-TAB */}
+        {subTab === 'gallery' && (
+          <div className="space-y-4 pt-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <input
+                type="text"
+                value={caption}
+                onChange={(e) => setCaption(e.target.value)}
+                placeholder={t.mediaCaption}
+                className="bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs text-slate-800"
+              />
+              <select
+                value={category}
+                onChange={(e) => setCategory(e.target.value)}
+                className="bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs text-slate-800"
+              >
+                {['catMeal', 'catInsulin', 'catReport', 'catGif'].map((c) => (
+                  <option key={c} value={c}>{t[c]}</option>
+                ))}
+              </select>
+              <label className="cursor-pointer bg-[#3A4E6C] hover:bg-[#2C3E57] text-white font-bold text-xs rounded-2xl px-4 py-2.5 flex items-center justify-center gap-2 transition">
+                <Upload className="w-4 h-4" />
+                <span>{t.uploadMediaBtn}</span>
+                <input type="file" accept="image/*" onChange={handleUploadGallery} className="hidden" />
+              </label>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {['catAll', 'catMeal', 'catInsulin', 'catReport', 'catGif'].map((c) => (
+                <button
+                  key={c}
+                  onClick={() => setMediaFilter(c)}
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-bold transition ${
+                    mediaFilter === c ? 'bg-[#3A4E6C] text-white' : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {t[c]}
+                </button>
+              ))}
+            </div>
+
+            {filteredMedia.length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-400">{t.noMedia}</div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5">
+                {filteredMedia.map((item) => (
+                  <div key={item.id} className="bg-slate-50 border border-slate-200 rounded-2xl overflow-hidden group">
+                    <div className="relative aspect-square bg-white">
+                      <img
+                        src={item.dataUrl}
+                        alt={item.caption}
+                        onClick={() => onPreviewImage(item.dataUrl)}
+                        className="w-full h-full object-cover cursor-pointer group-hover:scale-105 transition"
+                      />
+                      <button
+                        onClick={() => onDeleteMedia(item.id)}
+                        className="absolute top-2 end-2 p-1.5 rounded-full bg-white/90 text-rose-600 shadow"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="p-2.5">
+                      <div className="text-xs font-bold text-slate-800 truncate">{item.caption}</div>
+                      <div className="text-[10px] font-semibold text-blue-600">{t[item.category]}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 16. PROFILE & BACKUP VIEW
+ * ========================================================================== */
+function ProfileView({
+  t,
+  profile,
+  logs,
+  meals,
+  onSaveProfile,
+  onReplayOnboarding,
+  onImportData,
+  onLoadDemo,
+  onClearDemo,
+  hasDemo,
+}) {
+  const [form, setForm] = useState(profile);
+  useEffect(() => setForm(profile), [profile]);
+
+  const bmi = useMemo(() => {
+    const h = Number(form.height) / 100;
+    const w = Number(form.weight);
+    if (!h || !w) return null;
+    const val = (w / (h * h)).toFixed(1);
+    let label = t.bmiNormal;
+    let color = '#10B981';
+    if (val < 18.5) { label = t.bmiUnder; color = '#0EA5E9'; }
+    else if (val >= 25 && val < 30) { label = t.bmiOver; color = '#F59E0B'; }
+    else if (val >= 30) { label = t.bmiObese; color = '#E11D48'; }
+    return { val, label, color };
+  }, [form.height, form.weight, t]);
+
+  const handleExport = () => {
+    const blob = new Blob([JSON.stringify({ profile, logs, meals }, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `glucopulse-clinical-backup-${getTodayISO()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImport = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        onImportData(JSON.parse(ev.target.result));
+      } catch (err) {
+        console.error(err);
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  return (
+    <div className="max-w-2xl mx-auto space-y-4">
+      <div className="bg-white border border-slate-200/80 rounded-3xl p-6 shadow-sm space-y-5">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <CharacterAvatarSVG gender={form.gender} size={58} animated={false} />
+            <div>
+              <h2 className="text-base font-extrabold text-slate-900">{t.profileTitle}</h2>
+              <button
+                type="button"
+                onClick={onReplayOnboarding}
+                className="text-xs font-bold text-[#3B82F6] hover:underline flex items-center gap-1 mt-0.5"
+              >
+                <Play className="w-3 h-3" />
+                <span>{t.obReplay}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            onSaveProfile({
+              ...form,
+              targetMin: Number(form.targetMin) || 70,
+              targetMax: Number(form.targetMax) || 140,
+            });
+          }}
+          className="space-y-4"
+        >
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">{t.fullName}</label>
+              <input
+                type="text"
+                value={form.fullName}
+                onChange={(e) => setForm({ ...form, fullName: e.target.value })}
+                className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs font-semibold text-slate-900"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">{t.age}</label>
+                <input
+                  type="number"
+                  dir="ltr"
+                  value={form.age}
+                  onChange={(e) => setForm({ ...form, age: e.target.value })}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3 py-2.5 text-xs font-bold text-slate-900"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">{t.gender}</label>
+                <select
+                  value={form.gender}
+                  onChange={(e) => setForm({ ...form, gender: e.target.value })}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-2.5 py-2.5 text-xs font-bold text-slate-900"
+                >
+                  <option value="male">{t.male}</option>
+                  <option value="female">{t.female}</option>
+                  <option value="other">{t.other}</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">{t.height}</label>
+              <input
+                type="number"
+                dir="ltr"
+                value={form.height}
+                onChange={(e) => setForm({ ...form, height: e.target.value })}
+                className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs font-bold text-slate-900"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">{t.weight}</label>
+              <input
+                type="number"
+                dir="ltr"
+                value={form.weight}
+                onChange={(e) => setForm({ ...form, weight: e.target.value })}
+                className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs font-bold text-slate-900"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">{t.activityLevel}</label>
+              <select
+                value={form.activityLevel}
+                onChange={(e) => setForm({ ...form, activityLevel: e.target.value })}
+                className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs font-bold text-slate-900"
+              >
+                <option value="sedentary">{t.actSedentary}</option>
+                <option value="light">{t.actLight}</option>
+                <option value="moderate">{t.actModerate}</option>
+                <option value="active">{t.actActive}</option>
+                <option value="athlete">{t.actAthlete}</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">{t.unitLabel}</label>
+              <div className="grid grid-cols-2 gap-2">
+                {['mg/dL', 'mmol/L'].map((u) => (
+                  <button
+                    type="button"
+                    key={u}
+                    dir="ltr"
+                    onClick={() => setForm({ ...form, unit: u })}
+                    className={`py-2.5 rounded-2xl text-xs font-extrabold border transition ${
+                      form.unit === u
+                        ? 'bg-blue-50 border-[#3B82F6] text-blue-700'
+                        : 'bg-slate-50 border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {u}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">{t.targetMin}</label>
+              <input
+                type="number"
+                dir="ltr"
+                value={form.targetMin}
+                onChange={(e) => setForm({ ...form, targetMin: e.target.value })}
+                className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs font-bold text-slate-900"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">{t.targetMax}</label>
+              <input
+                type="number"
+                dir="ltr"
+                value={form.targetMax}
+                onChange={(e) => setForm({ ...form, targetMax: e.target.value })}
+                className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-2.5 text-xs font-bold text-slate-900"
+              />
+            </div>
+          </div>
+
+          {bmi && (
+            <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3">
+              <span className="text-xs font-semibold text-slate-600">{t.bmiLabel}</span>
+              <div className="flex items-center gap-2">
+                <span dir="ltr" className="text-base font-extrabold text-slate-900">{bmi.val}</span>
+                <span
+                  className="px-2.5 py-0.5 rounded-full text-[11px] font-bold text-white"
+                  style={{ backgroundColor: bmi.color }}
+                >
+                  {bmi.label}
+                </span>
+              </div>
+            </div>
+          )}
+
+          <button
+            type="submit"
+            className="w-full py-3 rounded-full bg-[#3A4E6C] hover:bg-[#2C3E57] text-white text-xs font-extrabold shadow-md transition"
+          >
+            {t.saveProfile}
+          </button>
+        </form>
+      </div>
+
+      {/* Backup & Demo Controls */}
+      <div className="bg-white border border-slate-200/80 rounded-3xl p-5 shadow-sm space-y-3">
+        <h3 className="text-sm font-extrabold text-slate-900">{t.backupSection}</h3>
+        <div className="flex flex-wrap gap-2.5">
+          <button
+            onClick={handleExport}
+            className="px-4 py-2 rounded-full bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 flex items-center gap-2"
+          >
+            <Download className="w-4 h-4 text-emerald-600" />
+            <span>{t.exportJson}</span>
+          </button>
+          <label className="cursor-pointer px-4 py-2 rounded-full bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 flex items-center gap-2">
+            <Upload className="w-4 h-4 text-blue-600" />
+            <span>{t.importJson}</span>
+            <input type="file" accept="application/json" onChange={handleImport} className="hidden" />
+          </label>
+          {!hasDemo ? (
+            <button
+              onClick={onLoadDemo}
+              className="px-4 py-2 rounded-full bg-blue-50 hover:bg-blue-100 text-xs font-bold text-blue-700 flex items-center gap-2"
+            >
+              <Database className="w-4 h-4" />
+              <span>{t.loadDemo}</span>
+            </button>
+          ) : (
+            <button
+              onClick={onClearDemo}
+              className="px-4 py-2 rounded-full bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-600 flex items-center gap-2"
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>{t.clearDemo}</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
